@@ -53,6 +53,8 @@ INPUT
                            instead of fetching each from the RCSB; `fetch-weights ccd` downloads one into the weights
                            directory, which is then read by default
   --ccd-dir=<dir>          where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)
+  --method=<name>         Boltz-2 only: md, 'x-ray diffraction' (default), 'solution nmr', etc.
+                           MD conditions a conformational ensemble; it does not specify physical time.
 
 ALIGNMENT (none by default: single sequence)
   --search                 the protein chains' alignments from the ColabFold MMseqs2 server, paired for a
@@ -80,6 +82,8 @@ TEMPLATES (up to four slots)
 FOLD
   --out=<path>             fold.pdb by default; a .cif name writes mmCIF
   --samples=N              diffusion samples per seed, ranked by AlphaFold 3's ranking score (1)
+  --max-parallel-samples=N  cap diffusion samples per GPU; e.g. --samples=1000 --max-parallel-samples=5
+                           reuses one trunk and bounds device memory (default: existing automatic batch size)
   --seed=N | --seeds=a,b   the job's modelSeeds, else 42
   --recycles=N             trunk recycles, N+1 passes (3)
   --recycle-tolerance=<A>  stop recycling once the prediction moves less than this
@@ -525,6 +529,9 @@ inline std::vector<std::string> precisionFlag(const Run& run) {
 static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   // (option(), not has(): has() matches a bare --flag, and each of these takes a value)
   if (!run.args.option("server").empty()) return af3Client(run);
+  // Refuse a bad method or another model before fetching any weights. A client
+  // is checked by its featuriser against the server's actual model instead.
+  boltzMethodOption(run.list, familyFor(run.model).name);
   const bool serve = !run.args.option("serve").empty(), batch = !run.args.option("batch").empty();
   if (serve && batch) throw std::runtime_error("--serve and --batch are two ways to fold many jobs: one at a time");
   if (serve)
@@ -624,7 +631,7 @@ static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
 // name rather than dropped - a template handed to ESMFold2 must not fold as though it were not there
 static const std::set<std::string>& readsInput(const std::string& port) {
   static const std::set<std::string> AF3 = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template",
-                                            "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa", "no-span-chains", "ccd"};
+                                            "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa", "no-span-chains", "ccd", "method"};
   static const std::set<std::string> AF2 = {"job", "sequence", "a3m", "paired-a3m", "search", "template", "template-search-chains",
                                             "max-msa", "max-extra", "msa-mask", "template-pad"};
   static const std::set<std::string> EF2 = {"job", "sequence", "a3m", "kinds", "ligands", "smiles", "modify", "ccd", "max-msa"};

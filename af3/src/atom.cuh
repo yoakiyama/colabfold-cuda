@@ -3,6 +3,7 @@
 // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
 #pragma once
 #include "pairtrack.cuh"
+#include "boltz_conditioning.cuh"
 #include "../../plm/esm2.cuh"
 
 // The adaptive LayerNorm's two forms: AlphaFold 3's sigmoid(scale) * LN(x; eps 1e-5) + shift, and chai-1's
@@ -1604,30 +1605,6 @@ __global__ void targetFeatK(const int* aatype, const float* profile, const float
   else v = atom[(size_t)token * 384 + (c - 63)];
   out[t] = v;
 }
-// boltz2's target_feat: the atom encoder's 384 columns PLUS six bias-free projections (restype,
-// [profile | deletion mean], mol type, cyclic, method = x-ray, modified), a sum rather than AF3's
-// concatenation
-__global__ void targetFeatSumK(float* tf, const int* aatype, const float* profile, const float* delMean,
-                               const int* isDna, const int* isRna, const int* isLigand, const int* isModified,
-                               const float* wRes, const float* wProf, const float* wMol, const float* wMethod,
-                               const float* wMod, const float* dnRes, const float* dnProf, int tokens, int C) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)tokens * C) return;
-  int token = (int)(t / C), c = (int)(t % C);
-  float v = 0;
-  int a = aatype[token];
-  if (a >= 0 && a < 31) v += wRes[a * C + c];
-  for (int k = 0; k < 31; ++k) v += profile[token * 31 + k] * wProf[k * C + c];
-  v += delMean[token] * wProf[31 * C + c];
-  // Boltz's DN, the DNA unknown: a DNA token adds DN's column less N's by its class-30 weight (null before the rows)
-  if (dnRes && isDna && isDna[token]) v += (a == 30 ? dnRes[c] : 0.f) + profile[token * 31 + 30] * dnProf[c];
-  // (a flag the batch does not carry is false everywhere)
-  int mol = isLigand && isLigand[token] ? 3 : isRna && isRna[token] ? 2 : isDna && isDna[token] ? 1 : 0;
-  v += wMol[mol * C + c];
-  v += wMethod[1 * C + c];                      // x-ray diffraction, the default method
-  v += wMod[(isModified && isModified[token] ? 1 : 0) * C + c];
-  tf[t] += v;                                   // cyclic: no cyclic chains, so its term is zero
-}
 inline const int* flagDev(const std::string& k) { return M.has(k) ? Idev(k) : nullptr; }
 // chai-1's token features (af3-any-model model.py, create_target_feat_embedding): one_hot(aatype, 31) W + b
 // + [profile (31) | deletion_mean] W' (the ESM2 term is added after, as a GEMM)
@@ -1718,12 +1695,18 @@ inline float* buildTargetFeat() {
     if (!hasW(S + "resType")) { fprintf(stderr, "atom-only target_feat without its six summed terms\n"); exit(1); }
     EncoderOut e = atomEncoder("targetFeat.encoder", "targetFeat.reference", nullptr, nullptr, nullptr);
     int C = 384;
+    const double methodValue = M.meta("batch.methodId", 1);
+    if (!std::isfinite(methodValue) || methodValue != std::floor(methodValue) || methodValue < 0 ||
+        methodValue >= M.len(S + "method") / C) {
+      fprintf(stderr, "invalid Boltz-2 batch.methodId %.17g\n", methodValue); exit(1);
+    }
+    const int methodId = (int)methodValue;
     float* tf = scratch<float>("targetFeat", (size_t)tokens * C);
     CK(cudaMemcpyAsync(tf, e.tokenAct, (size_t)tokens * C * 4, cudaMemcpyDeviceToDevice, STREAM));
     targetFeatSumK<<<blocks((size_t)tokens * C), 256, 0, STREAM>>>(tf, Idev("batch.aatype"), Fdev("batch.profile"),
       Fdev("batch.deletionMean"), flagDev("batch.isDna"), flagDev("batch.isRna"), flagDev("batch.isLigand"), flagDev("batch.isModified"),
       W(S + "resType"), W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
-      hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr, tokens, C);
+      hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr, methodId, tokens, C);
     return tf;
   }
   EncoderOut e = atomEncoder("targetFeat.encoder", "targetFeat.reference", nullptr, nullptr, nullptr);

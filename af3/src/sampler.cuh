@@ -10,6 +10,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <limits>
 
 struct Normal {                 // seeded Gaussian deviates
   std::mt19937_64 gen; std::normal_distribution<double> dist{0.0, 1.0};
@@ -325,6 +326,7 @@ struct DiffusionOptions {
   double stepScale = 0;        // --step-scale=S: the step's scale (0: the model's own - AF3's 1.5, chai-1's 2)
   bool scheduleGiven = false;  // --schedule= said (chai-1's default schedule is its own, not the geometric one)
   bool given = false;          // a flag set one
+  int maxParallelSamples = 0;  // 0 preserves the existing batch size; a positive cap bounds device memory
   // 🔴 MOTIF INPAINTING ON THE ANSWER (--motif=<file>, 2026-10-30): each step's denoised estimate has the listed atoms
   // replaced by their target coordinates, the target rigidly fitted onto the estimate's own atoms first (so the motif
   // keeps its internal geometry and the fold chooses where it sits); the noisy walk then steps toward that. Lines of
@@ -336,6 +338,15 @@ struct DiffusionOptions {
 // a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
 // caller fails the fold, or on a server the job, never the process
 inline int diffusionFlag(const char* f, DiffusionOptions& o) {
+  if (!strncmp(f, "--max-parallel-samples=", 23)) {
+    const char* value = f + 23; char* end = nullptr;
+    const long count = strtol(value, &end, 10);
+    if (!*value || *end || count < 1 || count > std::numeric_limits<int>::max()) {
+      fprintf(stderr, "--max-parallel-samples takes a positive integer, not %s\n", value); return -1;
+    }
+    o.maxParallelSamples = (int)count;
+    return 1;   // A memory limit, not a change to the sampling distribution (o.given).
+  }
   bool bad = false;
   auto value = [&](const char* name, const char* a, const char* b, bool& set) {
     const size_t n = strlen(name);

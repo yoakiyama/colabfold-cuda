@@ -767,8 +767,9 @@ static int foldMain(int argc, char** argv) {
     std::string ext = cifPath(out) ? ".cif" : ".pdb";     // --out=*.cif: mmCIF, as AlphaFold 3 writes
     std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ext ? out.substr(0, out.size() - 4) : out;
     bool many = seedList.size() > 1 || samples > 1;
-    // every (seed, sample) through the denoiser together, up to ten a batch: a batch's GEMMs cost far
-    // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens)
+    // A batch's GEMMs cost far less than its rows (five samples' diffusion is 1.6x
+    // one's at 68 tokens). An explicit cap bounds the batch when generating a
+    // large ensemble, while leaving the existing default unchanged.
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
     const size_t perBatch = std::max<size_t>(samples, 10);
@@ -821,9 +822,23 @@ static int foldMain(int argc, char** argv) {
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
     }
-    std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
-      return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
+    // Keep the prepared denoiser and its scratch alive until every diffusion
+    // batch has finished. The confidence phase releases that scratch, including
+    // buffers referenced by the CUDA graph. Coordinates wait in host memory.
+    std::vector<float> xs;
+    const size_t diffusionBatch = diffusion.maxParallelSamples > 0 ? (size_t)diffusion.maxParallelSamples : std::max<size_t>(mySeeds.size(), 1);
+    for (size_t b0 = 0; b0 < mySeeds.size(); b0 += diffusionBatch) {
+      const size_t bn = std::min(diffusionBatch, mySeeds.size() - b0);
+      NS = (int)bn;
+      if (b0 > 0) FRAME_HOOK = nullptr;     // frames follow the first sample's first diffusion batch
+      if (diffusion.maxParallelSamples > 0)
+        printf("  diffusion batch %zu: %zu samples (limit %d)\n", b0 / diffusionBatch, bn, diffusion.maxParallelSamples);
+      std::vector<uint64_t> batchSeeds(mySeeds.begin() + b0, mySeeds.begin() + b0 + bn);
+      auto batchXs = sample(steps, batchSeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
+        return (const float*)denoiseStep(df, noisy, tHat, dLevel);
+      }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt);
+      xs.insert(xs.end(), batchXs.begin(), batchXs.end());
+    }
     if (dealt) {
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);

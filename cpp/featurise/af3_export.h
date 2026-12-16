@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "af3_extras.h"
+#include "boltz_method.h"
 #include "ccd.h"
 #include "entries.h"
 #include "featurise.h"
@@ -378,6 +379,7 @@ inline Af3Export exportAf3(const Args& args) {
   std::string familyName = args.option("family");
   if (familyName.empty()) throw std::runtime_error("--family=<model> names the dialect (a native export reads no manifest)");
   const FamilyFlags& D = familyFor(familyName);
+  const std::optional<int> methodId = boltzMethodOption(args.list, D.name);
 
   std::string sequence = args.option("sequence");
   bool haveJob = !args.option("job").empty();
@@ -650,6 +652,12 @@ inline Af3Export exportAf3(const Args& args) {
   }
   batch.numMsa = jsParseFloat(args.option("max-msa", "1024"));   // the trunk's rows a pass, drawn afresh each (msa_draw.h)
   addBatch(E, batch, !D.chaiTokenEmbedding);
+  if (methodId) {
+    // The official CLI broadcasts its --method override to every token. Store
+    // that broadcast as input metadata; a served fold must read its own value.
+    E.m("batch.methodId", *methodId);
+    out.said.push_back("Boltz-2 method conditioning: " + args.option("method") + " (id " + std::to_string(*methodId) + ")");
+  }
   if (D.chaiTokenEmbedding) addEsm2Inputs(E, batch);
   E.i("batch.contactClasses", af3ContactClasses(batch));
   if (D.structuralTokens) addStructural(E, batch);

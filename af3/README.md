@@ -45,6 +45,31 @@ Needs an NVIDIA GPU (T4 and newer: sm_75, sm_80, sm_86, sm_89, ...), the CUDA to
 
 Every set of weights carries its authors' licence; check it before use beyond research.
 
+### Boltz-2 method conditioning
+
+`--model=boltz2 --method=md` selects Boltz-2's MD-conditioned conformational ensemble.
+The default remains `--method='x-ray diffraction'`. Method names are case-insensitive
+and follow Boltz-2's categories, including `solution nmr` and `electron microscopy`.
+Other models refuse `--method`.
+
+For Boltz-2's standard diffusion settings, select them explicitly:
+
+```
+./cf-af3 --model=boltz2 --method=md --sequence=YOUR_PROTEIN_SEQUENCE --a3m=protein.a3m \
+         --recycles=3 --steps=200 --samples=1000 --max-parallel-samples=5 \
+         --update=euler --schedule=karras --out=md.pdb
+```
+
+These are diffusion samples conditioned on MD-derived structures, without physical
+time intervals between samples. A batch line or resident-server request can set its
+own method. The method is stored with the featurised input as `batch.methodId`
+(MD 0, X-ray 1); older inputs without this metadata keep X-ray conditioning.
+`--max-parallel-samples` bounds each GPU's diffusion batch without repeating the trunk;
+it does not change the requested sample count. Sample coordinates wait in host
+memory until diffusion finishes, then pass through confidence scoring and output.
+On V100, use `--exact` for float32 computation. Weight precision is a separate
+choice: use a full-precision `--bundle` for unquantized weights.
+
 ## Input
 
 **An AlphaFold 3 job file** - `--job=<job.json>`, either dialect (AlphaFold Server's or the open one). It is the
@@ -123,6 +148,7 @@ Up to four slots.
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | `.cif` writes mmCIF |
 | `--samples=N` | 1 | diffusion samples a seed, ranked by AlphaFold 3's ranking score |
+| `--max-parallel-samples=N` | automatic | positive cap on diffusion samples per GPU; use a small value for large ensembles |
 | `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded; one trunk serves them all |
 | `--recycles=N` | 3 | trunk recycles (N+1 passes) |
 | `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
