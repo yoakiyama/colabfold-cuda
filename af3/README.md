@@ -44,6 +44,26 @@ search). See the [top README](../README.md#what-you-need).
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
+### Boltz-2 method conditioning
+
+`--model=boltz2 --method=md` selects Boltz-2's MD-conditioned conformational ensemble.
+The default remains `--method='x-ray diffraction'`. Method names are case-insensitive
+and follow Boltz-2's categories, including `solution nmr` and `electron microscopy`.
+Other models refuse `--method`.
+
+For Boltz-2's standard diffusion settings, select them explicitly:
+
+```
+./cf-af3 --model=boltz2 --method=md --sequence=YOUR_PROTEIN_SEQUENCE --a3m=protein.a3m \
+         --recycles=3 --steps=200 --samples=5 \
+         --update=euler --schedule=karras --out=md.pdb
+```
+
+These are diffusion samples conditioned on MD-derived structures, without physical
+time intervals between samples. A batch line or resident-server request can set its
+own method. The method is stored with the featurised input as `batch.methodId`
+(MD 0, X-ray 1); older inputs without this metadata keep X-ray conditioning.
+
 ## Input
 
 ### A job file
