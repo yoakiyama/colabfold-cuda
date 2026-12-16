@@ -356,7 +356,7 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     return true;
   };
   if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
-  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.multistep = false; o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
+  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
   if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
@@ -420,10 +420,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (SAMPLER_SIGMA_MAX > 0) sigmaMax = SAMPLER_SIGMA_MAX;
   if (M.flag("trunk.dialect.chaiSampler")) {
     if (opt.multistep || opt.splitAt > 0) {
-      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); exit(1);
+      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); lfExit(1);
     }
+    auto inpainted = [&](const float* noisy, float tHat, const float* level) {
+      const float* d = denoiseFn(noisy, tHat, level);
+      return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;
+    };
     // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
-    return sampleChai(steps, seeds, mask, denoiseFn, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
+    return sampleChai(steps, seeds, mask, inpainted, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
                       opt.stepScale);
   }
   if (opt.stepScale > 0) stepScale = opt.stepScale;
@@ -431,7 +435,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     levels[k] = opt.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
                               : noiseSchedule((double)k / steps, 16, sigmaMin, sigmaMax, rho);
   if (opt.splitAt > 0) {      // two geometric segments, in A: 16 sigmaMax -> splitAt in splitAbove steps, then -> 16 sigmaMin
-    if (opt.splitAbove >= steps) { fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps); exit(1); }
+    if (opt.splitAbove >= steps) { fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps); lfExit(1); }
     const double top = std::log(16 * sigmaMax), mid = std::log(opt.splitAt), bottom = std::log(16 * sigmaMin);
     for (int k = 0; k <= steps; ++k)
       levels[k] = std::exp(k <= opt.splitAbove ? top + (double)k / opt.splitAbove * (mid - top)
@@ -440,7 +444,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (tail != 0) {
     if (opt.splitAt > 0) {
       fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's "
-                      "endpoints\n", tail); exit(1);
+                      "endpoints\n", tail); lfExit(1);
     }
     // (its points on whichever schedule the fold runs - Karras, or the geometric default - then its own ending)
     const int points = tail == 1 ? steps : steps + 1;
@@ -492,7 +496,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
-    double injected = noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous));
+    // Zero nominal churn stays zero after tHat is rounded to float32.
+    double injected = (level > gammaMin && gamma0 != 0)
+        ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms);
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
@@ -507,7 +513,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double w = 0;
     if (opt.multistep && step > 1 && tHat < opt.multistepBelow) {
       const double h = std::log(tHat / level), hPrev = std::log(tHats[step - 2] / tHat);
-      if (h > 0 && hPrev > 0) w = h / (2 * hPrev);
+      // (so is any whose w would reach 1: churn makes it 5 at 200 steps, which diverges, and a last step to 0 infinite)
+      if (h > 0 && h < 2 * hPrev) w = h / (2 * hPrev);
     }
     if (opt.multistep)
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
@@ -535,8 +542,8 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   std::vector<size_t> order;
   std::ifstream tf(DATA_DIR + "/template.pdb");
   if (tf) {
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); exit(1); }
+    FILE* f = openOut(path, "w");
+    if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
     std::string line;
     while (std::getline(tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
@@ -561,8 +568,8 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   const int* aatype = M.i("batch.aatype"); const int* names = M.i("batch.refAtomNameChars");
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
   const int* chain = M.i("batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
-  FILE* f = fopen(path.c_str(), "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); exit(1); }
+  FILE* f = openOut(path, "w");
+  if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
   int serial = 1;
   // (PDB's fields: a serial of five digits and a chain of one letter - past 99,999 atoms the serial wraps, as the
   // chain letter already does past 26 chains, so the columns stay where every reader looks; mmCIF holds either)
@@ -674,7 +681,8 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
-  const int* asym = M.i("batch.asymId"); const int* res = M.i("batch.residueIndex");
+  const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+  const int* res = M.i("batch.residueIndex");
   const float* seq = M.f("batch.seqMask");
   auto chainId = [](int a) {
     std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
@@ -706,7 +714,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
-  FILE* f = fopen((stem + "_confidences.json").c_str(), "w");
+  FILE* f = openOut(stem + "_confidences.json", "w");
   fwrite(j.data(), 1, j.size(), f);
   fclose(f);
 
@@ -721,9 +729,11 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   else { cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN); }
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
   auto num = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
-  f = fopen((stem + "_summary_confidences.json").c_str(), "w");
+  f = openOut(stem + "_summary_confidences.json", "w");
+  // chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm (AlphaFold 3 since
+  // google-deepmind/alphafold3 97de3b2; one per token before it) - token_chain_ids is the per-token list
   fprintf(f, "{\n  \"chain_ids\": [");
-  for (int i = 0; i < n; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(asym[i]).c_str());
+  for (int a = 0; a < nc; ++a) fprintf(f, "%s\"%s\"", a ? ", " : "", chainId(chains[a]).c_str());
   fprintf(f, "],\n");
   if (!tmTerm.empty()) {
     fprintf(f, "  \"chain_pair_iptm\": [");
@@ -773,12 +783,12 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
         fprintf(f, "],\n");
       }
     }
-    // the minimum PAE over ordered pairs, row in one chain and column in the other
+    // the minimum PAE over ordered pairs, row in one chain and column in the other; only a token with a frame has a row
     std::vector<double> mn((size_t)nc * nc, INFINITY);
     for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
       int a = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
       int b = (int)(std::find(chains.begin(), chains.end(), asym[j]) - chains.begin());
-      if (a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
+      if (frame[i] && a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
     }
     fprintf(f, "  \"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {

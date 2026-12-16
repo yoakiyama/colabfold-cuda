@@ -156,7 +156,7 @@ its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
 ```
 bash build.sh af3                       # cf-af3, the featuriser linked in (cpp/featurise/standalone.o)
 cpp/featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>   # or --sequence=<SEQ> [--a3m=...]
-./cf-af3 in --bundle=<weights dir>/af3am-af3 --family=af3 --fold --out=fold.pdb      # --exact: the float32 path
+./cf-af3 in --weights=<weights dir>/af3am-af3 --family=af3 --fold --out=fold.pdb      # --exact: the float32 path
 python3 af3/score.py fold.pdb fixtures/5caj-crystal.pdb A
 ```
 
@@ -166,8 +166,8 @@ structural stage. Writing them wants the reference's dumps and float32 weights, 
 `cuda/af3/export-model.mjs --oracle`) and not published.
 
 🔴 **NO MAP FILE: THE WEIGHTS ARE WALKED FROM THE BUNDLE** (cpp/featurise/af3_weights.h, the port of
-shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table generated from
-shared/af3/dialect.js by tools/gen-native-featuriser-tables.mjs). `--family=<m>` names the dialect; the
+shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table, cpp/featurise/dialects.inc, kept in
+colabfold-cpp and held to af3-any-model's model_config.py by featurise/check_dialects.py). `--family=<m>` names the dialect; the
 walk reads the bundle's tensor names and shapes and says which slice of which tensor each native weight
 is - zeros, ones, or a per-block LayerNorm scale folded into its projection as the page's loader folds
 it - so a re-exported bundle needs nothing regenerated. It replaced `af3/maps/*.map`, which a
@@ -194,7 +194,7 @@ SEP 0.074 / 0.108).
 
 **Chai-1** (`--family=chai1`) folds through the same binary on af3-any-model's conventions (the
 `chai*` flags in shared/af3/dialect.js), and takes two things nobody else does: ESM2 3B's embeddings,
-computed in the fold from af3-any-model's `lm/esm2.bin.zst` (`--esm-bundle=<its directory>`, within
+computed in the fold from af3-any-model's `lm/esm2.bin.zst` (`--esm-weights=<its directory>`, within
 1.0e-2 of the float32 model, its int8 codes resident), and chai-lab's structure token-pair weights,
 which af3-any-model's converter drops and its chai1 blobs now carry (dev/tools/export_chai1_structure_pair.py
 reads them out of chai-lab, dev/tools/add_chai1_structure_to_blob.py adds them). Against af3-any-model at f32, every trunk seam
@@ -269,7 +269,7 @@ recycles, 1 sample). Warm, with them: 6MRR 0.73 s (trunk 197 ms, five samples' d
 261 tokens 2.69 s (1.20 + 1.20).
 `--fold` options (`--fold` itself is accepted and changes nothing: every run folds): `--steps=200 --recycles=3 --seed=42`, `--seeds=a,b,c`
 (every seed, as AF3 runs a job's modelSeeds - a job's list is used when no seed is given; one trunk
-serves them all, its features not depending on the seed, and every (seed, sample) goes through the
+serves them all unless it depends on the seed, as with a deep alignment, and every (seed, sample) goes through the
 denoiser in one batch of up to ten: three seeds of two samples 1.69 -> 1.02 s of diffusion on
 barnase-barstar; the files are `<out>_seed<s>_sample<k>.pdb`, the scores AF3's
 `<out>_ranking_scores.csv`), `--samples=N`
@@ -280,7 +280,7 @@ are AF3's own definitions (src/scores.cuh): has_clash, a polymer chain with more
 half its atoms within 1.1 A of a non-neighbouring polymer atom; fraction_disordered, the protein
 residues whose DSSP accessibility (each chain alone, mkdssp's dot surface reproduced) averaged
 over 25 residues exceeds 0.581 of their maximum. Both are exact against AF3's functions on the
-structures this port writes (`scores_oracle.py`, run with af3-any-model's environment: every
+structures this port writes (`dev/tools/af3/scores_oracle.py`, run with af3-any-model's environment: every
 residue's DSSP accessibility identical over 1,500 residues, a modified residue included, and
 has_clash on both sides of its threshold); `af3 - --score-pdb=FILE` scores any PDB. Beside every structure, what the page's archive
 writes: `<stem>_confidences.json` (atom_chain_ids and atom_plddts in the PDB's atom order, the
@@ -592,7 +592,7 @@ af3-6mrr 0.515 A / 87.57 where int5 gives 0.550 / 87.39; the kitchen sink 79.04 
 
 ## Other AF3-lineage models
 
-`--model=<name>` on `fold` (or `--bundle=` on the exporter, `--oracle-model=<name>` for its own
+`--model=<name>` on `fold` (or `--bundle=` on the JavaScript exporter, `--oracle-model=<name>` for its own
 oracles) folds the other checkpoints the page offers, through the same dialect flags:
 
 | model | against its own af3-any-model oracles | 6MRR from its sequence | 5CAJ + its crystal |
@@ -1794,9 +1794,9 @@ So the exchanges go by COPY ENGINES (`cudaMemcpyAsync`/`cudaMemcpy2DAsync` from 
 no SM held):
 - **the triangle's operands and products** (`copyPlanes`, `copyRows`): each piece one run at both ends;
 - **the attention bias** (`copyBias`): a rank's piece one rectangle in either layout, one 2-D copy a destination;
-- on tag **`archive/mg-ring-ce`** (the branch, archived 2026-10-18), every **pair transpose** - packed first on the device (`packTransposeK`, local, ~10x a link)
+- on LocalFold's tag **`archive/mg-ring-ce`** (the branch, archived 2026-10-18), every **pair transpose** - packed first on the device (`packTransposeK`, local, ~10x a link)
   so each destination's piece is one run a row, then one 2-D copy a rank - with the column ring pipelined over three
-  slots (tag `archive/mg-ring-ab`) so they overlap. Simulated rank of 8 at 5,928 tokens: on the stream 157 -> 59 GB a pass
+  slots (LocalFold's tag `archive/mg-ring-ab`) so they overlap. Simulated rank of 8 at 5,928 tokens: on the stream 157 -> 59 GB a pass
   and +1.5% (the ordinary path), 339 -> 241 GB and +0.9% (the ring); a simulated rank's copies are local and contend
   with the attention for HBM.
 All byte-identical to the push kernels on 2 and 3 ranks sharing one card. On 8 x A100 an all-to-all ran at 233 GB/s a
@@ -1924,7 +1924,7 @@ rows or columns at a time: **10,761 tokens on this 40 GB A100 in 2.7 hours** (tr
 confidence 3.1), clean geometry - but it is ~800 lines (windowed passes, double-buffered copies, a host-memory
 bias cache), costs ~770 bytes of host RAM a token pair (89 GB at 10,761; a Colab A100 has 83.5, a T4 12.7),
 and buys folds that take hours of a model trained on a few hundred tokens. It lives on tag
-**`archive/tier2-host-pair`** (d0b061b) to revisit. What it found that every big fold keeps: the MSA attention in
+LocalFold's **`archive/tier2-host-pair`** (d0b061b) to revisit. What it found that every big fold keeps: the MSA attention in
 blocks of alignment rows, the blocked triangle's blocks as wide as what is free allows (each reads the whole
 fixed operand), and the sampler's per-step conditioning and the encoder's pair projection given back when
 their last reader is done.
@@ -1943,3 +1943,466 @@ weights) at matched settings, steady-state:
 | 5CAJ x 4, 1044 tokens, no MSA, 1 pass | 11.1 s | **3.42 s** | 3.2x |
 
 JAX's first call carries ~60 s of compilation, where a first native fold is within 15% of a warm one.
+
+**A small pair's kernels in warp sets** (2026-11-30, from AF2's port - dev/af2.md has the reasoning and Nsight
+Compute's reading). At a small pair the card is idle and a call is one warp's chain of MMAs, so a block is four row
+tiles times sets of warps, the rows LayerNorm'd once and each set a share of the weight's columns: `triInSK`,
+`gridInSK` (four sets while a 64-row block has an SM to itself, two to 2.5-3 blocks an SM), `triOutSK`, `gridOutSK`
+(two sets, a block an SM), `fusedTransitionSK` in its SwiGLU form (two sets, f32 accumulators handed over f16: four
+sets at 512 threads were no faster, 24.2 against 23.4 us). `gridInSK` writes the pair bias in either order of the
+pair. 6MRR (68 tokens), a call: triangle input 16.9 -> 14.2 us, attention input projection 16.5 -> 12.4, triangle
+output 12.9 -> 12.0, attention output 7.4 -> 6.9, transition 23.4 -> 21.9; the trunk's four passes AlphaFold 3
+72.8 -> 68.7 ms, Boltz-2 108 -> 104. Every gate case within its band, served folds exact.
+
+## Moved from the README (2026-11-30)
+
+The README was rewritten as a user guide. These are the original passages it shortened, merged or dropped, verbatim (their headings demoted).
+
+From the README's opening paragraph:
+
+`cf-af3` is a native CUDA AlphaFold 3 that also folds the models built on it: Boltz-2, Chai-1, Protenix-2,
+IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0 and Mol-1. It takes what AlphaFold 3 takes - an AF3 job JSON in either
+dialect, or sequences with alignments - including proteins, DNA, RNA, CCD and SMILES ligands, glycans, ions, modified
+residues and bases, covalent bonds, templates, several seeds and samples, and a job's own `userCCD`. With `--search` it
+fetches the alignments and templates itself. It writes what AlphaFold 3 writes: the structure (PDB or mmCIF), pLDDT,
+PAE, PDE, contact probabilities, pTM/ipTM and their per-chain forms, `has_clash`, `fraction_disordered`, the ranking
+score and the ranking CSV, and on request the embeddings and the distogram.
+
+From the README's Quick start (the prose under the commands):
+
+
+One command runs the whole protocol in one process: the model's weights are downloaded the first time, the input is
+read and featurised, the MSA search runs if asked, and the fold writes the structure and its confidences. Nothing else
+is installed or started - no Python, no Node. Folding the KRAS job above takes 1.6 s from command to PDB on an A100
+once the weights are on disk.
+
+`--help` prints every option; with no arguments the binary prints a short usage.
+
+Needs an NVIDIA GPU (T4 and newer: sm_75, sm_80, sm_86, sm_89, ...), the CUDA toolkit to build (`nvcc`, cuBLAS),
+`g++`, and `curl` and `gzip` at run time (the weight download and the MMseqs2 search).
+
+From the README's Models (the table and the note under it; the AlphaFold 3 terms statement is kept verbatim in the README's Weights and licence):
+
+#### Models
+
+`--model=` picks the checkpoint. All nine run through this one binary on af3-any-model's published int8 weights
+(huggingface.co/sokrypton/af3-any-model), each with its own conventions.
+
+| `--model=` | | download |
+|---|---|---:|
+| `af3` (default) | AlphaFold 3 - Google DeepMind's parameters, **academic non-commercial use only**: the first download asks you to accept the [terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md), or pass `--accept-model-terms=alphafold3` | 350 MB |
+| `boltz2` | Boltz-2 | 487 MB |
+| `chai1` | Chai-1 - also downloads ESM2 3B (2.5 GB), whose embeddings it reads | 312 MB |
+| `protenix2` | Protenix-2 | 292 MB |
+| `intellifold2` | IntelliFold-2 | 800 MB |
+| `rosettafold3` | RoseTTAFold3 (diffusion sampler only) | 352 MB |
+| `opendde` | OpenDDE | 541 MB |
+| `openbind0` | OpenBind-0 | 351 MB |
+| `mol1` | Mol-1 (Molence Bio) - Protenix-2's model at c_z 448 with a PairMixer stack and a 320-wide trunk | 503 MB |
+
+Every set of weights carries its authors' licence; check it before use beyond research.
+
+From the README's Input (the job file, constraints and crosslinks paragraphs):
+
+**An AlphaFold 3 job file** - `--job=<job.json>`, either dialect (AlphaFold Server's or the open one). It is the
+fullest form: proteins, DNA, RNA, ligands by CCD code or SMILES, ions, glycans (a ligand chain of several
+components), modified residues and bases, declared covalent bonds (`bondedAtomPairs`), alignments
+(`unpairedMsa`/`pairedMsa`) and templates carried inline, `userCCD`, and `modelSeeds` (every seed is folded). All
+fourteen of AlphaFold 3's own example jobs fold (`fixtures/af3-jobs/`). A job that asks for a template search wants
+`--search-templates`.
+
+**Pocket and contact constraints** - af3-any-model's `constraints`, read by the two models trained on them, Boltz-2
+and chai-1; every other model refuses a job that carries one:
+
+```json
+"constraints": [
+  {"pocket": {"binder": "B", "contacts": [["A", 9], ["A", 12], ["A", 16]], "maxDistance": 6.0}},
+  {"contact": {"token1": ["A", 41], "token2": ["B", 1, "PG"], "maxDistance": 8.0}}
+]
+```
+
+A pocket asks the binder chain to sit within `maxDistance` of each listed residue; a contact asks two tokens to (a
+residue, or a ligand's atom - Boltz-2 only). `force` (Boltz's sampler steering) is refused. A job without constraints
+folds exactly as it would otherwise.
+
+**Crosslinks** - [af3x](https://github.com/KosinskiLab/af3x)'s `crosslinks`: each pair becomes the crosslinker
+itself, a ligand covalently bonded to the two residues it joins, rather than a distance:
+
+```json
+"crosslinks": [{"name": "DSSO", "residue_pairs": [[["A", 27], ["B", 21]]]}, {"name": "sulfo-SDA", "residue_pairs": [[["A", 49], ["B", 35]]]}]
+```
+
+An NHS-ester end bonds LYS NZ, SER OG, THR OG1, TYR OH or residue 1's N; a diazirine end (the SDA family, a pair's
+second residue) the residue's last side-chain atom. The crosslinkers are built in, so a job needs no `userCCD`. A
+residue carries one crosslink: a pair on a residue already crosslinked is dropped, with a note, as af3x does. Any model
+takes them. A crosslink is a declared bond, not a hard constraint: crosslinks the model cannot satisfy together get
+broken, and how hard a model holds a declared bond is the model's own.
+
+From the README's Input - The alignment:
+
+#### The alignment
+
+None (single sequence) by default.
+
+- `--search` - the protein chains' alignments from the ColabFold MMseqs2 server, the paired block included for a
+  complex. **It sends your sequences to api.colabfold.com**, which is why it is a flag. The alignment is kept beside
+  the structure as `<out>.a3m`, so a second fold can reuse it with `--a3m=`.
+- `--msa-server=<url>` - another MMseqs2 server (your own) for `--search` and `--search-templates`, in place of
+  https://api.colabfold.com.
+- `--a3m=<a.a3m>[,<b.a3m>]` - one per protein chain; `--paired-a3m=` for a complex's paired rows.
+- `--max-msa=1024` - the rows a trunk pass reads, drawn afresh each pass from the whole alignment; at most 1024
+  (AlphaFold 3's `num_msa`, which every model of its lineage keeps), and a larger value is refused rather than capped.
+
+
+From the README's Input - Templates:
+
+#### Templates
+
+Up to four slots.
+
+- `--template=<file>:<chain>[@<query chain>]` - a PDB or mmCIF chain aligned to a query chain (0-based, 0 when
+  absent). `,` separates slots. `+` joins parts into one slot spanning several chains - one structure placing them,
+  its interface included: `--template=1brs.pdb:A@0+1brs.pdb:D@1`. `&` packs each chain's own template into one slot
+  as AlphaFold 3 does, the chains masked from each other: `--template='a.pdb:A@0&b.pdb:A@1'`.
+- `--no-span-chains` - a `+`-joined slot's chains masked from each other, as `&` packs them.
+- `--search-templates` - each protein chain's best four hits from the same MMseqs2 search, fetched and aligned, every
+  chain's k-th in slot k as AlphaFold 3 does. It sends the sequences to the server as `--search` does.
+- `--template-search-chains=0,1` - with `--search`: each listed chain's best hit, every chain's in one slot.
+
+
+From the README's Fold options, Precision, GPUs and memory, Diagnostics:
+
+#### Fold options
+
+| flag | default | |
+|---|---|---|
+| `--out=<path>` | `fold.pdb` | `.cif` writes mmCIF |
+| `--samples=N` | 1 | diffusion samples a seed, ranked by AlphaFold 3's ranking score |
+| `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded, each with its own trunk where that depends on the seed (as with a deep alignment) |
+| `--recycles=N` | 3 | trunk recycles (N+1 passes) |
+| `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
+| `--steps=N` | 200 | diffusion steps |
+| `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule; `--update=euler --schedule=karras` is AlphaFold 3's own walk; `--no-churn` drops the noise injection. `--update=multistep` (with `--multistep-below=<A>`) is an experiment. `chai1` takes them on its own sampler: its default is the exponential step on its own schedule (`--update=euler` its older step, `--schedule=geometric` the lineage's schedule) |
+| `--step-scale=<S>` | the model's own (AF3 1.5, chai-1 2) | the update's scale, the exponent of the exponential step - an experiment's knob |
+| `--chai-second-order` | | chai-1's two denoiser calls a step (chai-lab's own sampler) |
+| `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
+| `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: each diffusion step's denoised estimate has the listed atoms put at their target coordinates, the target first fitted rigidly onto the estimate's own atoms (so the motif keeps its shape and the fold chooses where it sits). Lines `<token> <atom> <x> <y> <z>`, a token 0-based or `-<asym id>` for a whole chain (a ligand's atoms by name), three at least. `--motif-until` stops it below that noise level, so the last steps are the model's own |
+| `--frames=<dir>` | | every intermediate result as it lands (below) |
+| `--save-embeddings`, `--save-distogram` | | what AlphaFold 3's flags of the same names write (below) |
+
+#### Precision
+
+The default is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32 (`--fast` is accepted and
+changes nothing).
+
+- `--exact` - float32 throughout, the path held to the reference to about 1e-6; slower.
+- `--no-fp8` - on a card with FP8 tensor instructions (compute capability 8.9 on: an L4, an RTX, a Blackwell), the fast
+  path without its FP8 GEMMs and attention. FP8 is an approximation; without it the fold is the one an A100 makes. A
+  card without FP8 takes the flag and changes nothing.
+
+#### GPUs and memory
+
+- `--gpus=N|all` - one fold across several GPUs, one process a GPU with the pair split between them; one job at a time.
+  Not with `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor `chai1` or `opendde`.
+- `--memory=<GB>` - hold the fold to this much device memory; the big-input paths take over sooner.
+
+#### Diagnostics
+
+- `--mem` - the device memory in use at each phase, and the largest scratch buffers.
+- `--stages` - each stage's time, the trunk's and the diffusion's.
+- `--profile` - the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`).
+
+
+From the README's Output (the ranking-score paragraph):
+
+Samples are ranked by AlphaFold 3's ranking score, `0.8 ipTM + 0.2 pTM + 0.5 fraction_disordered - 100 has_clash`
+(pTM alone for one chain). The two structure terms are AlphaFold 3's own definitions: `has_clash` is a polymer chain with more
+than 100 atoms, or half its atoms, within 1.1 A of a non-neighbouring polymer atom; `fraction_disordered` is the share
+of protein residues whose DSSP accessibility, averaged over 25 residues, exceeds 0.581 of their maximum. Both are exact
+against AlphaFold 3's functions. Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it
+can be reproduced alone.
+
+From the README's Weights:
+
+#### Weights
+
+Downloaded once into `af3am-<model>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. The
+download is locked, so two folds asking at once share one, and an interrupted one leaves nothing that reads as
+finished. `cpp/featurise/fetch-weights <model>` fetches without folding (it takes `--weights-dir` too).
+
+
+From the README's Ligand and residue definitions (the CCD):
+
+#### Ligand and residue definitions (the CCD)
+
+A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By default
+each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd`
+(`--ccd-dir=<dir>` names another), so a new component needs the network once. To fold with none:
+
+- `cpp/featurise/fetch-weights ccd` downloads the whole dictionary once into the
+  weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no `--ccd`
+  needed;
+- or `--ccd=<components.cif>` names a dictionary you already have (AlphaFold 3 installs carry one; `.gz` works, plain
+  is ~30x faster to read).
+
+A run that reads a dictionary reads that alone: a code it lacks is refused (`Error: XYZ is not in the CCD ...`), never
+fetched from the network behind it. Folds are byte-identical either way.
+
+
+From the README's Many folds:
+
+#### Many folds
+
+- `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`, quoted as a shell would; the command's
+  own input and fold flags apply to every line) in one process: the weights load once, every fold after the first is
+  warm, and each line is featurised while the ones before it fold - three folds in 2.4 s where three commands take
+  4.4. Each input's outputs are byte-identical to folding it alone.
+- `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device and every kernel warm (stop it
+  with Ctrl-C or a signal). Each `./cf-af3 --server=<dir> --job=... --out=...` then featurises its input for the
+  server's model, hands it over, waits, prints the server's output and exits with its status - 6MRR in 0.46-0.52 s a
+  command, against ~1.5 s starting both each time. A served job takes its own `--samples`, `--steps`, `--recycles`,
+  `--seed(s)`, sampler flags, `--af3-defaults`, `--recycle-tolerance`, `--save-*`, `--chai-second-order`,
+  `--motif` and `--frames`; any other flag, a precision that is not the server's, another model, or a server that is
+  not running is refused by name. The outputs are byte-identical either way.
+
+
+From the README's Accuracy (the opening sentence and the AlphaFold 3 seam table):
+
+#### Accuracy
+
+Each model is held stage by stage to af3-any-model's own reference (its oracle dumps), and folded against deposited
+structures. AlphaFold 3 on the float32 path (`--exact`) against its reference on 6MRR:
+
+| seam | `--exact` | fast path |
+|---|---|---|
+| z_after_msa | 1.0e-4 | 1.2e-4 |
+| trunk_out_pair | 3.0e-5 | 4.2e-4 |
+| one denoiser call | 1.8e-5 | 1.8e-3 |
+| confidence PAE / PDE | 2.8e-6 / 3.7e-6 | |
+
+
+From the README's The gate:
+
+#### The gate
+
+`python3 af3/gate.py` folds 6MRR from its sequence through every model but chai-1, plus AlphaFold 3 on ligands, a
+modified residue, DNA, a glycan, AlphaFold 3's kitchen-sink job, 5CAJ with its alignment, and 5CAJ and barnase-barstar
+with their crystals as templates; it scores each against the deposited structure and holds its RMSD, mean pLDDT and pTM to
+`af3/gate-baseline.json`; its `served` arm folds every case again on one resident server and holds each to its cold
+fold. Run it after any change to the kernels. `--write` re-records the baseline, `--only=` takes models or case names. A baseline is one machine's: a fold does
+not reproduce to the digit on another GPU. `python3 af3/score.py <pred.pdb> <ref.pdb> [A,D]` scores a fold (a complex
+with one superposition over all chains), and `python3 af3/bonds.py <fold.pdb>` its bond lengths by class.
+
+From the README's closing paragraph:
+
+---
+
+How the port was built, measured and checked - the kernels, what was tried and not taken, the memory studies and the
+multi-GPU work - is in [dev/af3.md](../dev/af3.md).
+
+From fixtures/af3-jobs/README.md (rewritten for users; these paragraphs describe the original LocalFold test suite,
+whose test files are not in this repository, and its "five it refuses" predates every example folding):
+
+They are here because `test/job-json.test.js` checks our reader against our
+reading of the specification, and both of the archive bugs this week were that
+same mistake made while writing. These are files we did not write: they carry
+`dialect: "alphafold3"` at `version` 3 and 4, an `id` LIST standing for copies,
+`description` keys inside a chain body, and `modificationType`/`basePosition`
+where a protein says `ptmType`/`ptmPosition`.
+
+`test/af3-example-jobs.test.js` runs the reader over every one of them and
+asserts what each becomes - **including the five it refuses**, each by the name
+of the field that stopped it. Nothing here is fetched at test time.
+
+The fixtures README's original first paragraph (the files now sit flat, not under `examples/`):
+
+Vendored, unmodified, from [google-deepmind/alphafold3][repo] under the Apache
+License 2.0. `examples/*.json` are the thirteen worked examples that ship with
+the pipeline; `alphafold_input.json` is `src/alphafold3/common/test_data/`'s
+kitchen-sink input, which uses nearly every field the format has at once.
+
+[repo]: https://github.com/google-deepmind/alphafold3
+
+## 🔴 Chai-1 reads chai-lab's OWN MSA, not AlphaFold 3's pool with chai's features (2026-12-03)
+
+CASP17, against Chai-1's published predictions (18 cases, 5 seeds x 5 samples, top-ranked): chai1 here read AF3's
+1,024-row draw until today, which lost 9zcl's TCR docking (TM 0.82 against 0.93). Reading the whole pool instead
+(`CHAI_MSA_DEPTH`, chai-lab's `recycle_msa_subsample=0`) fixed 9zcl and broke 9oeg/9oef (lDDT 0.59 -> 0.45): AF3's
+pool is 7,964 species-paired rows and then every unpaired row - the paired ones' duplicates included - up to 16,383,
+where chai-lab itself, on the identical alignments, reads 11,237 (MSA-server route) or 10,000 (a3m route) and folds
+9oeg at 0.58, as the reference does.
+
+So `cpp/featurise/chai_pool.h` builds chai-lab 0.6.1's rows: the a3m route (`merge_a3m_in_directory` over each chain's
+own unpaired alignment: its first record the query, the rest uniref90, no key), the uniref90 quota (`head(quota - 1)`
+over the groups in SORTED name order), the priority sort - numpy's `argsort(kind="quicksort")`, an unstable introsort,
+ported (`npArgsortQuick`) and the same permutation on x86 and aarch64 - the pairing (`pair_and_merge_msas`), the
+16,384 cut, the joined `drop_duplicates`, the profile and deletion mean over each chain's rows after the quota, and
+every cell's database and IsPairedMSA (`batch.msaSource`, `batch.msaPaired`, which the trunk's chai embedding reads per
+cell). Held to chai-lab's own `get_msa_contexts` on 9sr1 and 9oeg: 0 of 14,560,000 cells differ in token, mask,
+deletion, database or IsPairedMSA; profile and deletion mean to 3e-8. The trunk never draws or slot-fills chai's rows.
+
+| top-ranked, 18 cases | lDDT | TM | iLDDT | DockQ |
+|---|---|---|---|---|
+| reference | 0.686 | 0.614 | 0.417 | 0.387 |
+| AF3's pool, slot draw of 1,024 (before) | 0.685 | 0.603 | 0.410 | 0.390 |
+| AF3's pool, whole | 0.674 | 0.607 | 0.405 | 0.371 |
+| chai-lab's rows (now) | 0.687 | 0.614 | 0.409 | 0.385 |
+
+Which route made the reference is not settled: on 9sr1 (one 17-residue chain) the a3m route reproduces its pTM to
+3e-4 where the server route (which drops a single-protein job's query row) is 2e-3 off, but on 9zcl and 9oeg no route
+tried reproduces it exactly (9zcl pTM: a3m route 0.735, the package's TaxID-tagged pairing.a3m with chai's own species
+pairing 0.756, against 0.765). Memory: a deep chai alignment's trunk scratch is given back after the trunk where the
+MSA outweighs the pair, and the grouped outer product's two whole buffers are a lever, so 9oeg (1,456 tokens, 10,000
+rows) folds on a 40 GB A100 (it ran out twice: the distogram after the trunk, and the transition's whole-rows lever
+taking the outer product's room).
+
+## OpenDDE-v2: the port, its memory, and CASP17 (2026-12-08)
+
+OpenDDE-v2 (Aureka, OpenDDE 2.0.0, the OpenDDE-v2 Community License) is OpenDDE's network at c_s = c_z = 512 -
+triangle heads 16, the diffusion's pair 256, 1,021 M parameters. It is a variant of OpenDDE (cpp/featurise/variants.h):
+the same network and dialect but for two of 2.0.0's featurisation changes, `emptyTemplateGapAll` (no template anywhere:
+every empty slot GAP, where 1.1.0 gaps the first and zero-pads the rest) and `unknownMasked` (an unknown polymer
+residue a masked design position - its MSA rows GAP but the query's, its profile from that, no deletions or template
+atoms). Its widths are the blob's (af3-any-model 73fab36, `opendde/opendde_v2.int8.bin.zst`); one hard-coded width
+was in the way, the atom encoder's trunk single (384, now off its LayerNorm).
+
+**Parity.** colabfold-jax's opendde_v2 (355a543) against genuine OpenDDE 2.0.0: all 23 input cases of its vendor
+harness at <= 2.4e-4. This port against colabfold-jax's oracles on 6MRR, `--exact`: target_feat 2.3e-8, z_init 1.4e-7,
+z_after_template 1.1e-7, z_after_msa 1.9e-7, trunk_out_pair 1.05e-6, single 3.8e-7, the expander and refiner on the
+oracle's inputs 0 to 1.6e-7, denoise 2.4e-6, confidence 1.6e-7 to 3.9e-7. The oracles came from LocalFold's dumpers
+(dump_af3_trunk_taps / denoise, and copies of the OpenDDE structural and confidence dumpers taking MODEL and MODEL_DIR)
+and its export-model.mjs --oracle; the JS dialect there has no v2, so the exported template passes were set to v2's
+(template.0.repeat 4) by hand - without that, z_after_template read 4.1e-2, which is the GAP-slot convention alone.
+
+**Memory: what an OpenDDE fold needs, measured.** The fit check said 10.7 bytes a channel a structural pair plus the
+trunk's pairs, from when the confidence head ran on the structural tokens; it refused CASP17 9yrq and 9yrb (2,234 and
+2,224 residues, ~4,200 structural tokens) on a 96 GB card. Measured as the smallest --memory a fold completes in with
+the check off (a throwaway build): with the structural pair in f32, 9yw4 17-18 GB and 11ag 23-24 GB (~7.0 bytes over
+an 8.1 GB base). Then the structural pair went bf16 on the fast path (the expander writes it, the refiner runs on
+PAIR16, prepareDiffusion is told: DIFF_PAIR16, apart from TRUNK_PAIR16) and the residue trunk's pair parks in host
+memory from the expander to the confidence head: 9yw4 15-16, 11ag 18-19, 9oef (1,446 residues, 2,776 structural
+tokens) 28-29 GB, running out in the refiner's triangle (~5.2 bytes). The check asks 5.5 (fast) / 7.5 (--exact). 9oef
+folds on a 40 GB A100; a 96 GB card takes ~2,900 residues. 11ag's five seeds with the bf16 pair: pLDDT unchanged to
+two decimals; the gate's opendde_v2-6mrr 1.869 -> 1.876 A.
+
+**Speed.** Against OpenDDE 2.0.0 in its fastest supported setup (opendde-kernel and cuEquivariance; 2.0.0 times
+featurisation and forward together, so InferenceRunner.predict is timed alone), warm, one sample, 4 passes, 200 steps,
+A100: 68 tokens 0.58 / 9.82 s (17x), 256 2.56 / 13.02 (5.1x), 384 5.22 / 22.85 (4.4x), 512 9.20 / 38.19 (4.2x);
+colabfold-jax 7.41 / 15.19 / 25.80 at 256 / 384 / 512. On CASP17 at OpenDDE's own settings (5 seeds x 5 samples, 10
+passes, 200 steps, whole job wall time): RTX PRO 6000 against 2.0.0 with opendde-kernel 1.86-2.0x (9yv2 159 / 296 s,
+9zcl 235 / 437, 12es 313 / 588, 37mf 499 / 978, 9oef 745 / 1506); GH200 against 2.0.0 with cuEquivariance (no
+opendde-kernel on aarch64) 7-20x (11eh 22 / 412, 9yw4 171 / 1219, 12er 220 / 1750). The diffusion now takes all of a
+job's seed x sample runs in one batch where the lever allows: OpenDDE's 25 at 518 residues, 20.7 -> 19.3 s (A100).
+Where the rest goes at 1,036 tokens: grid attention 46% of a trunk pass (its flash core grows as n^3; it already
+takes its exponentials two to an instruction), the transition 19%, the triangles 16% each.
+
+**CASP17** (`~/benchmark`, OpenStructure's compare-structures / compare-ligand-structures against the deposited
+assemblies). Over 13 cases where all three finished, top-ranked prediction: the package's own OpenDDE-v2 predictions
+lDDT 0.753, TM 0.649, DockQ 0.520, ligand within 2 A 0.347; genuine 2.0.0 rerun on the RTX and GH200 from the
+package's inputs 0.747, 0.664, 0.521, 0.369 (it reproduces the package); this port 0.774, 0.652, 0.582, 0.369. The
+means of 25 agree case by case but on 9oef and 9oeg, where this port is far better in every sample (9oef mean lDDT
+0.79 against genuine's 0.42 from the package's inputs): its job is the ColabFold-form alignment (6,855 row-paired rows
+a chain) where the package pairs by species (13,084 / 9,307 / 1 rows) - the input, not the port.
+Over the 19 cases this port has folded, top-ranked: lDDT 0.752 against the package's 0.726, TM 0.657 / 0.643, DockQ
+0.470 / 0.398, ligand within 2 A 0.397 / 0.456 (the means of 25 agree; the top-1 pick differs on a few ligand cases).
+9yrb (2,224 residues, 4,184 structural tokens) folds on the RTX PRO 6000 in 2,044 s, its five trunks 1,800 of them, mean
+lDDT 0.79 as the package's; OpenDDE 2.0.0 with opendde-kernel ran out of memory on every seed on the same card (it
+asked for 16.8 GiB more with 78 GiB held).
+
+**Genuine OpenDDE 2.0.0 needed two things to fold CASP17.** Its CCD cache lacks A1CZA, A1DPN, A1J75, A1J76 and
+A1J91 (the CASP17 ligands): their RCSB definitions appended to a copy of components.cif and their molecules built with
+Protenix's gen_ccd_cache routine into a copy of the RDKit pickle, given as OPENDDE_ROOT_DIR. And installing
+opendde-kernel downgrades rdkit to 2025.9.6, which cannot read that pickle ("attempt to add self-bond", on every job):
+rdkit 2026.9.3 restored.
+
+## Helico: Protenix v1 conditioned on contacts (2026-12-09)
+
+Helico (timodonnell/helico, Apache-2.0) is Protenix v1.0.0 trained MSA-free with one added input: a three-state
+residue contact map (0 unknown, 1 no contact, 2 contact) through a bias-free 3 -> 128 linear into `z_init`. Its weights
+are not published as an af3-any-model blob; colabfold-jax's `converters/helico.py` (not yet merged there) writes a
+float32 one (416 records), read from `<weights-dir>/af3am-helico/` and never fetched (fetch.h refuses).
+
+It is a VARIANT of protenix2 (cpp variants.h) - every width read off the blob - with five differences:
+
+- **The template stack's triangle is 128 wide on a 64-channel pair** (v2's is 64), and its attention four heads (v2's
+  two). The heads were already read off the shapes; the triangle assumed its hidden width was the pair's. `triangle()`
+  now reads it off `.projection` (2H columns): where H != C it takes the unfused form - the one a 64-channel template
+  stack already took - with every buffer, the contraction's batch and the centre norm at H. Every fused and blocked form
+  is gated on H == C, so no other model moves (the af3 gate, 46 cases, all ok). Sharded or TIGHT_STACK with H != C is
+  refused rather than run.
+- **No MSA module** (dialect `msaFree`): the blob carries the module's untrained initialisation, which no pass runs;
+  and `s_inputs`' profile and deletion mean zeroed by the featuriser, as Helico's `build_s_inputs(use_msa=False)` does -
+  gating the module alone would leave the alignment's conservation in `s_inputs`.
+- **The contact table** (`contact_conditioning/weights`, walked as `trunk.embedder.helicoContact`): added after the
+  bond terms through constraints.cuh's `addConstraintTable`, the batch's `contactState` (af3-featurise `--contacts=`)
+  as the index. Not cached across jobs: the batch's device copy IS the index, forgotten with the input. With no map
+  nothing is added, as `fold(contacts=None)` adds nothing - not the UNKNOWN row everywhere.
+- **The AdaLN shift bias** (`single_cond_bias/bias` at 75 sites: the token transformer's 48, the three atom
+  transformers' 27): Helico's `norm_s` has a bias Protenix's lacks. Its scale half the converter folds into
+  `single_cond_scale/bias`; its shift half (`W_sh b`) has no slot, so it is a new tensor, applied in the token
+  transformer's folded conditioning (the bias row's shift half, zero for every other model) and after the atom
+  transformers' shift projection. Zeroing them moves 8HXS 0.06-0.08 A (CA, same seed) with pLDDT unchanged to two
+  decimals - read, and small, as ~4% of each shift should be.
+- **Run defaults** (`--defaults`): 10 passes, 5 samples, 200 steps (train.py's inference(), inference.py's fold()).
+  Ranking is AlphaFold 3's score, where Helico ranks a monomer by pTM - 100 x clash; on these targets the two agree.
+
+Two refusals: `--contacts` for any other model, and Helico's blob folded under another dialect (its contact table
+present without `msaFree`).
+
+**Held to Helico's own PyTorch package, stage by stage** (2026-12-09; `~/data/helico-port/oracle/parity.sh` on the
+GH200: Helico's modules run in float32 on THIS port's featurised batch, their seams appended as the oracles this binary
+already checks - `oracle.trunk.stages.*`, `oracle.denoise.*` at sigma 16, `oracle.realdenoise.*` at 0.5 on a real
+re-noised structure, `oracle.confidence.stages.*`). On 8HXS with its full map, and 7BQD with cf-mfold's list and with
+none, `--exact`:
+
+| | relRMS |
+|---|---|
+| target_feat, z_init, z_after_template, trunk_in_single, single | 5e-8 - 2e-7 |
+| trunk_out_pair | 8.4e-7 - 9.6e-7 |
+| denoiser (sigma 16 / 0.5), every inner seam | 8.8e-7 / 3.1e-7, each seam <= 1.7e-6 |
+| confidence pLDDT (real atoms) / PAE / PDE | 1.1e-7 / 2.9e-7 / 3.6e-7 |
+
+Getting there found five things, none visible to the end-to-end gate the first version of this section relied on:
+
+- 🔴 **THE FIRST "1e-3 EVERYWHERE" WAS THE ORACLE.** Helico's `load_model()` casts the model to bfloat16 on Ampere and
+  newer unless told otherwise, and `.float()` after it only restores bf16-rounded weights - 1.1e-3 at the very first
+  seam, carried through all of them, with the port right throughout. `load_model(ck, dtype=torch.float32)`. Found by
+  recomputing the atom conditioning in float64 from each side's own inputs and weights: both exact, and different.
+- **Eight LayerNorm biases dropped by the converter** - Helico's diffusion uses biased `nn.LayerNorm`s where Protenix's
+  are weight-only (the conditioning's pair, single and noise norms, the atom encoder's two trunk norms, the decoder's
+  output norm, `s_to_token_norm`, `out_norm`), so the vendor map had nowhere to put them: the denoiser 1.2e-2 at its
+  first seam. This graph already reads an optional offset at all eight, so the converter emits them, and now REFUSES
+  any Helico tensor it neither maps, emits nor lists as provably inert (the attention pair norms' `z_norm` biases: one
+  constant per head on every logit of a row, which softmax cancels).
+- **The confidence head's two `s_inputs` projections exchanged**: Helico applies `linear_s1` along rows and Protenix
+  along columns, and Helico's own Protenix loader maps them by name. PAE 4.8e-3 -> 2.9e-7 swapped back in the converter.
+  Found by testing variants of Helico's head against the port's output, after a float32-noise perturbation showed the
+  head well-conditioned (2e-7) - so the 4.8e-3 could not be rounding.
+- **Protenix's inference-time MC dropout on the recycled pair** (0.4, on 40% of seeds) came with the protenix2 column;
+  Helico has none. It is why two seeds of four read 87.7 pLDDT where Helico in float32 reads 91.2 on every seed - the
+  gap the first version blamed on precision. Overridden off: all four seeds 91.16 now.
+- **Reference conformers**: Helico places the CCD's ideal coordinates, centred per residue and never rotated - not
+  Protenix's CCD-cache conformers or its random transform. A new row, `ccdIdealConformers`, and two overrides.
+
+And two refusals for what Helico never saw: an alignment (`--search`, `--a3m`, a job's MSAs) and a template (its
+embedder only ever builds Protenix's four empty slots).
+
+End to end, four seeds of five samples (`~/data/helico-port/gate/run.sh`), against Helico as it ships (bfloat16):
+
+| | none | cf-mfold top L | true, rest absent |
+|---|---:|---:|---:|
+| 8HXS Helico | 11.37 ± 0.28 (pLDDT 34.8) | 2.57 ± 0.34 (84.7) | 1.90 ± 0.05 (90.8) |
+| 8HXS cf-af3 | 10.42 ± 0.97 (36.0) | 2.34 ± 0.07 (84.7) | 1.94 ± 0.03 (91.2) |
+| 7BQD Helico | 1.95 ± 0.13 | 1.80 ± 0.11 | 1.77 ± 0.10 |
+| 7BQD cf-af3 | 1.89 ± 0.03 | 1.75 ± 0.04 | 1.74 ± 0.02 |
+
+(The sampler is this port's default, geometric with exponential updates; with `--update=euler --schedule=karras`,
+Helico's own, pLDDT is the same to 0.01.) Published as af3-any-model `033ef45` (`helico/helico{,.fp16,.int8}.bin.zst`);
+the int8 blob, which the binary fetches, folds within the seed spread of the float32 one on every arm. The gate's
+cases: `helico-6mrr`, and `helico-5caj-contacts` - a natural protein, pLDDT 27 without its contact list and 91 with,
+where a build that ignored the table cannot pass.
+
+On one resident server (`served_helico.py`: five jobs whose contact maps differ, then the first again) every warm fold
+is its cold fold to 0.000 A. 🔴 Its first run read 1-13 A on EVERY case, the first included, and was the test's fault:
+`--seed` went to the fold and not to the featuriser. A warm fold that differs from its cold one on job #1 is a
+configuration difference, not carried state.

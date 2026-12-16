@@ -1040,6 +1040,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     const size_t r = L % perHeadBlocks, group = r / ((size_t)sw * nq), within = r % ((size_t)sw * nq);
     const size_t left = perHead - group * sw, gsz = left < (size_t)sw ? left : (size_t)sw;
     b = (L / perHeadBlocks) * perHead + group * sw + within % gsz; qt = within / gsz;
+  } else if (sw < 0) {
+    // the heads of one row group back to back (the head the fast index): a row's q, k, v and gate interleave the heads
+    // in each position's record, so a head's 64-byte pieces are half of the 128-byte lines it pulls - the next head's
+    // blocks find the other halves in L2
+    b = ((size_t)blockIdx.y % (size_t)heads) * perHead + (size_t)blockIdx.y / (size_t)heads; qt = blockIdx.x;
   } else { b = blockIdx.y; qt = blockIdx.x; }
   int h = (int)(b / perHead); size_t rl = (b % perHead) * RR + rg;
   const bool live = RR == 1 || rl < rowsHere;                        // a last block's spare row computes, stores nothing
@@ -1508,6 +1513,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
 // (three warps a block - 96 queries, K and V a third less L2 traffic a score, still 12 warps an SM - measured level at
 // 6,000 tokens and 12% behind at 1,000: past the L2 (66% busy in Nsight Compute) the kernel is latency-bound at 168
 // registers a thread, three blocks an SM; key tiles of 32, 64 or 80 are 2-5% behind 48 at 6,000 too)
+// FA2_HEAD_FAST (AF2's binary, with LF_ACC16): the blocks' order below 3,500 tokens, flashGrid2R's sw < 0
+#ifndef FA2_HEAD_FAST
+#define FA2_HEAD_FAST LF_ACC16
+#endif
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
@@ -1520,9 +1529,14 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   const int bytes = std::max((ONE ? 1 : 2) * (int)fa2Stage<D, WARPS, BK, MT, RR>(), WARPS * RR * 16 * MT * (D + 8) * 2);
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC>), bytes); attr = true; }
-  dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
-  flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, bias, stride, out, n, heads, scale, qBias, rows,
-                                                                              rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : 0);
+  const size_t per = 65535 / heads * RR;     // (rows a launch: grid.y stops at 65,535, which a deep AF2 alignment reaches)
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = std::min(per, rows - at);
+    dim3 grid((n + BQ - 1) / BQ, (unsigned)((r + RR - 1) / RR * heads));
+    flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
+      qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
+      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_HEAD_FAST ? -1 : 0);
+  }
 }
 // 64-key tiles for the dense 32-wide grid attention where an SM holds two of its blocks (an A100, a Hopper part): on
 // the A100 4-7% faster than 48 at every length measured - 256 to 8,192 tokens, 0.145 against 0.156 ms at 256, 4.59 against
@@ -1901,10 +1915,16 @@ template <int D, int WARPS, int BK = FA_BK, bool REG = false,
           int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1>
 void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
+  if (const size_t per = 65535 / heads; rows > per) {     // (grid.y stops at 65,535, as in flashGrid2RRun)
+    for (size_t at = 0; at < rows; at += per)
+      flashGridHalfRun<D, WARPS, BK, REG, MINB>(qkvg + at * n * 4 * heads * D, bias, stride, mask, out + at * n * heads * D, n, heads,
+                                                r0 + at, std::min(per, rows - at), tr, scale, qBias);
+    return;
+  }
   const int qn = FLASH_QHI ? FLASH_QHI - FLASH_QLO : n;
   dim3 grid((qn + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
   if (FLASH_QHI && (mask || (D == 32 && WARPS == 4 && BK == 48))) {
-    fprintf(stderr, "flashGridHalfRun: a query range takes the unmasked 16/48/64-wide kernel only\n"); exit(1);
+    fprintf(stderr, "flashGridHalfRun: a query range takes the unmasked 16/48/64-wide kernel only\n"); lfExit(1);
   }
   const int bytes = (REG ? 1 : 2) * faStage<D, WARPS, BK>();
   if (mask) {                    // a null mask: every key real (see MASKED)
@@ -1945,7 +1965,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   // lacked, and the split loses at every size measured - 11.1 against 8.2 us at 68 tokens and five
   // rows, 27.0 against 13.4 at 150, 15.7 against 8.8 at 192 and two rows (a tie at 68 and two)
   if (FLASH_QHI && D == 32 && flashRegStaged()) {        // (flash2R1Strided below computes every query)
-    fprintf(stderr, "flashGridHalfLaunch: a query range does not take the register-staged 32-wide form\n"); exit(1);
+    fprintf(stderr, "flashGridHalfLaunch: a query range does not take the register-staged 32-wide form\n"); lfExit(1);
   }
   if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
@@ -2000,7 +2020,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
         break;
       }
       fprintf(stderr, "flashGridHalfLaunch: %d-wide heads do not fit 4 warps' shared memory on this card\n", D);
-      exit(1);
+      lfExit(1);
   }
 }
 // an 8-wide head unpadded (AF2's extra stack): flashGrid2R's D 8 form, where it takes the call - unmasked, cp.async
@@ -2055,13 +2075,13 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
       flashGrid2RRun<8, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     }
     else if (D == 64) flashGridHalfLaunch<64>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
-    else { fprintf(stderr, "flashGrid: no f16 kernel for head width %d\n", D); exit(1); }
+    else { fprintf(stderr, "flashGrid: no f16 kernel for head width %d\n", D); lfExit(1); }
   } else {
     dim3 g((n + 63) / 64, (unsigned)(rows * heads));
     if (D == 32) flashGridF32<32><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 16) flashGridF32<16><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 24) flashGridF32<24><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 64) flashGridF32<64><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
-    else { fprintf(stderr, "flashGrid: no f32 kernel for head width %d\n", D); exit(1); }
+    else { fprintf(stderr, "flashGrid: no f32 kernel for head width %d\n", D); lfExit(1); }
   }
 }

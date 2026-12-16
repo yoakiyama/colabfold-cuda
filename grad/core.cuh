@@ -94,6 +94,14 @@ inline void init() {
   GK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keepAll));
 }
 inline void setBf16(bool on) { BF16 = on; }
+// DETERMINISTIC: every gradient bitwise the same run to run and process to process. The flash backward accumulates dQ
+// and the attention-bias gradients in fixed point (an integer sum is the same in any order) where it otherwise uses
+// float atomics, and gemmEx takes cuBLASLt's first heuristic algorithm instead of timing its candidates (a timed pick
+// can differ between processes, and with it the order of a GEMM's sums). Off by default: the float atomics are faster.
+// (Parameter gradients that are float atomics - the LayerNorms' scale and offset, the bias column sums - still differ
+// in the last bits; with frozen weights, allocParamFrozen, there are none.)
+inline bool DETERMINISTIC = false;
+inline void setDeterministic(bool on) { DETERMINISTIC = on; }
 inline void setTf32(bool on) {
   TF32 = on;
   if (BLAS) GB(cublasSetMathMode(BLAS, on ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -200,6 +208,80 @@ struct Arena {
   }
 };
 inline Arena ARENA;
+
+// DETERMINISTIC's other half: an activation gradient scattered by atomics (an atom's into its token, a key's into its
+// query) summed in fixed point - 2^40, gradients to 8e6 resolved to 1e-12 - then added into the gradient once, so the
+// sum is the same in any order. FixedSum(g, n) is a no-op unless DETERMINISTIC; a kernel adds through addFx(p, f, v)
+// with f = sum.at(p) (null when off: a float atomic, as before).
+constexpr double FIXED_GRAD = 1099511627776.0;
+__device__ __forceinline__ void addFx(real* p, unsigned long long* f, real v) {
+  if (f) atomicAdd(f, (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
+  else atomicAdd(p, v);
+}
+#ifdef GRAD_F64
+// (a float32-only kernel - colSum4K - still compiles under -DGRAD_F64, where real is double)
+__device__ __forceinline__ void addFx(float* p, unsigned long long* f, float v) {
+  if (f) atomicAdd(f, (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
+  else atomicAdd(p, v);
+}
+#endif
+__global__ void addFromFixedK(real* g, const unsigned long long* f, size_t n) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && f[i]) g[i] += (real)((double)(long long)f[i] / FIXED_GRAD);
+}
+struct FixedSum {
+  real* g = nullptr; unsigned long long* f = nullptr; size_t n = 0;
+  FixedSum(real* g_, size_t n_) : g(g_), n(n_) {
+    if (!DETERMINISTIC || !g || !n) return;
+    f = reinterpret_cast<unsigned long long*>(ARENA.get((n * 8 + sizeof(real) - 1) / sizeof(real)));
+    GK(cudaMemsetAsync(f, 0, n * 8, STREAM));
+  }
+  unsigned long long* fx() const { return f; }
+  void finish() const { if (f) addFromFixedK<<<(unsigned)((n + 255) / 256), 256, 0, STREAM>>>(g, f, n); }
+};
+
+// The same for a kernel that adds into several parameters' gradients (an embedder's tables, a feature's weights):
+// FxScope registers each target's fixed-point copy in a device table - set by a one-thread kernel whose arguments
+// travel by value, so a CUDA graph captures it too - and the kernel adds through addFxT(p, v), which finds p's
+// range there (a float atomic when the table is empty: DETERMINISTIC off, or p not in it).
+constexpr int FX_SLOTS = 8;
+struct FxTable { real* base[FX_SLOTS]; size_t n[FX_SLOTS]; unsigned long long* f[FX_SLOTS]; int count; };
+__device__ FxTable FX_TABLE;
+__global__ void setFxTableK(FxTable t) { FX_TABLE = t; }
+__device__ __forceinline__ void addFxT(real* p, real v) {
+  const int c = FX_TABLE.count;
+  for (int i = 0; i < c; ++i) {
+    real* b = FX_TABLE.base[i];
+    if (p >= b && p < b + FX_TABLE.n[i]) {
+      atomicAdd(FX_TABLE.f[i] + (p - b), (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
+      return;
+    }
+  }
+  atomicAdd(p, v);
+}
+struct FxScope {
+  std::vector<FixedSum> sums;
+  bool on = false;
+  explicit FxScope(std::initializer_list<std::pair<real*, size_t>> targets) {
+    if (!DETERMINISTIC) return;
+    FxTable t{};
+    for (auto [g, n] : targets) {
+      if (!g || !n) continue;
+      if (t.count == FX_SLOTS) { fprintf(stderr, "FxScope: more than %d targets\n", FX_SLOTS); exit(1); }
+      sums.emplace_back(g, n);
+      t.base[t.count] = g; t.n[t.count] = n; t.f[t.count] = sums.back().fx(); ++t.count;
+    }
+    setFxTableK<<<1, 1, 0, STREAM>>>(t);
+    on = true;
+  }
+  void finish() {
+    if (!on) return;
+    setFxTableK<<<1, 1, 0, STREAM>>>(FxTable{});
+    for (auto& s : sums) s.finish();
+    on = false;
+  }
+  ~FxScope() { finish(); }
+};
 // Scratch for the rest of a scope: everything ARENA hands out after this is returned when it ends. A module's
 // backward runs in one, so only the saves and the running gradients outlive it.
 struct Scratch {
@@ -218,7 +300,7 @@ struct Param {
 struct Params {
   std::vector<Param*> all;
   void add(Param& p) { all.push_back(&p); }
-  void zeroGrad() { for (auto* p : all) GK(cudaMemsetAsync(p->g, 0, p->n * sizeof(real), STREAM)); }
+  void zeroGrad() { for (auto* p : all) if (p->g) GK(cudaMemsetAsync(p->g, 0, p->n * sizeof(real), STREAM)); }
   size_t count() const { size_t s = 0; for (auto* p : all) s += p->n; return s; }
 };
 inline void allocParam(Param& p, const std::string& name, size_t n) {
@@ -226,6 +308,18 @@ inline void allocParam(Param& p, const std::string& name, size_t n) {
   GK(cudaMalloc(&p.w, n * sizeof(real)));
   GK(cudaMalloc(&p.g, n * sizeof(real)));
   GK(cudaMemset(p.g, 0, n * sizeof(real)));
+}
+// FROZEN WEIGHTS: a parameter with no gradient (g null). Every weight-gradient kernel skips a null gradient - the
+// weight GEMMs (mmAT, mmATBf, the attention's and the triangle's fused q/k/v and projection GEMMs), the bias column
+// sums and the LayerNorms' scale and offset - so a backward through frozen weights computes its input gradients alone,
+// the same values as with gradients on, with none of the parameter-gradient work or buffers: what a design loop
+// (a sequence's gradient through a trained model) wants.
+inline void allocParamFrozen(Param& p, const std::string& name, size_t n) {
+  p.name = name; p.n = n; p.g = nullptr;
+  GK(cudaMalloc(&p.w, n * sizeof(real)));
+}
+inline void freezeParams(Params& ps) {   // (drop the gradients of parameters already allocated)
+  for (auto* p : ps.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
 }
 
 // ---------------------------------------------------------------- row-major GEMMs on cuBLAS's column-major
@@ -249,6 +343,7 @@ __global__ void sumPartialsK(real* dw, const real* p, int parts, size_t n, real 
   dw[i] = beta == 0 ? alpha * s : beta * dw[i] + alpha * s;
 }
 inline void mmAT(const real* x, const real* dy, real* dw, int M, int K, int N, real beta = 1.f, real alpha = 1.f) {
+  if (!dw) return;   // (a frozen parameter: no gradient)
   // measured on the A100 (grad/README.md): only TF32 with a one-tile output gains - 65,536 x 128 x 128 0.42 ms
   // -> 0.07 at 32 chunks - while pedantic float32's strided-batched kernels are 10-50x slower than its single GEMM
   // and a larger output already fills the device
@@ -307,17 +402,17 @@ __global__ void biasK(real* y, const real* b, size_t rows, int C) {
   if (t < rows * C) y[t] += b[t % C];
 }
 // g[c] += sum over rows of d[r, c]; a block a column tile, rows strided, one atomic a column a block
-__global__ void colSumK(real* g, const real* d, size_t rows, int C, int ld) {
+__global__ void colSumK(real* g, const real* d, size_t rows, int C, int ld, unsigned long long* fx = nullptr) {
   int c = blockIdx.x * 32 + threadIdx.x;
   if (c >= C) return;
   real s = 0;
   for (size_t r = blockIdx.y * blockDim.y + threadIdx.y; r < rows; r += (size_t)gridDim.y * blockDim.y) s += d[r * ld + c];
-  atomicAdd(&g[c], s);
+  addFx(&g[c], fx ? fx + c : nullptr, s);
 }
 // the same four columns a thread (float4 loads) where C allows: a block 32 x 4 = 128 columns by 8 row lanes, the
 // row lanes summed in shared memory and one atomic a column a block (atomics from every thread onto 128 addresses
 // were 5.6 ms of a 23 ms backward)
-__global__ void colSum4K(float* g, const float* d, size_t rows, int C, int ld) {
+__global__ void colSum4K(float* g, const float* d, size_t rows, int C, int ld, unsigned long long* fx = nullptr) {
   __shared__ float4 part[8][32];
   int c = (blockIdx.x * 32 + threadIdx.x) * 4;
   float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -330,21 +425,26 @@ __global__ void colSum4K(float* g, const float* d, size_t rows, int C, int ld) {
   __syncthreads();
   if (threadIdx.y || c >= C) return;
   for (int y = 1; y < 8; ++y) { float4 v = part[y][threadIdx.x]; s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w; }
-  atomicAdd(&g[c], s.x); atomicAdd(&g[c + 1], s.y); atomicAdd(&g[c + 2], s.z); atomicAdd(&g[c + 3], s.w);
+  addFx(&g[c], fx ? fx + c : nullptr, s.x); addFx(&g[c + 1], fx ? fx + c + 1 : nullptr, s.y);
+  addFx(&g[c + 2], fx ? fx + c + 2 : nullptr, s.z); addFx(&g[c + 3], fx ? fx + c + 3 : nullptr, s.w);
 }
 // (d at row stride ld: a column block of a wider matrix)
 inline void colSum(real* g, const real* d, size_t rows, int C, int ld = 0) {
-  if (!rows) return;
+  if (!rows || !g) return;
   if (!ld) ld = C;
   if (sizeof(real) == 4 && C % 4 == 0 && ld % 4 == 0 && ((uintptr_t)d & 15) == 0) {
     const int C4 = C / 4;
     const unsigned xb = (C4 + 31) / 32;
     dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 432 / xb)));
-    colSum4K<<<gr, b, 0, STREAM>>>((float*)g, (const float*)d, rows, C, ld);
+    const FixedSum fs(g, C);
+    colSum4K<<<gr, b, 0, STREAM>>>((float*)g, (const float*)d, rows, C, ld, fs.fx());
+    fs.finish();
     return;
   }
   dim3 b(32, 8), gr((C + 31) / 32, (unsigned)std::min<size_t>((rows + 7) / 8, 256));
-  colSumK<<<gr, b, 0, STREAM>>>(g, d, rows, C, ld);
+  const FixedSum fs(g, C);
+  colSumK<<<gr, b, 0, STREAM>>>(g, d, rows, C, ld, fs.fx());
+  fs.finish();
 }
 
 // ---------------------------------------------------------------- a Linear: y = x W + b, W [K, N] haiku's layout
@@ -406,7 +506,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
   static std::map<std::vector<long long>, Plan> plans;
   void* ws = ltWorkspace();
   auto align = [](const void* p) { const uintptr_t u = (uintptr_t)p; return u % 16 == 0 ? 16 : u % 8 == 0 ? 8 : u % 4 == 0 ? 4 : 2; };
-  const std::vector<long long> key{a, b, m, n, k, tA, la, tB, lb, tC, lc, beta != 0.f, align(A), align(B), align(C)};
+  const std::vector<long long> key{a, b, m, n, k, tA, la, tB, lb, tC, lc, beta != 0.f, align(A), align(B), align(C), DETERMINISTIC};
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan p;
@@ -429,7 +529,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
     cublasLtMatmulPreferenceDestroy(pr);
     if (!nh) { fprintf(stderr, "gemmEx: no cuBLASLt algorithm for %d x %d x %d\n", m, n, k); exit(1); }
     p.algo = h[0].algo;
-    if (nh > 1) {   // time them on a scratch C (offset as C is, for its alignment): two rounds, the minimum
+    if (nh > 1 && !DETERMINISTIC) {   // time them on a scratch C (offset as C is, for its alignment): two rounds, the minimum
       const size_t es = tC == CUDA_R_32F ? 4 : 2, bytes = ((size_t)lc * (n - 1) + m) * es + 16;
       char* sc; GK(cudaMallocAsync(&sc, bytes, STREAM));
       void* tc = sc + ((uintptr_t)C % 16);
@@ -467,6 +567,7 @@ template <class Y> inline void mmBTBf(const bf* dy, const bf* w, Y* dx, int M, i
 // as two CTAs, 0.8 ms a call, so it was cut into row chunks summed in a fixed order; gemmEx's timed cuBLASLt choice
 // splits K itself, its partials reduced in a workspace - 2.99 ms of GEMMs in AF2's backward against 3.11)
 inline void mmATBf(const bf* x, const bf* dy, float* dw, int M, int K, int N, float beta = 1) {
+  if (!dw) return;   // (a frozen parameter: no gradient)
   gemmEx(CUBLAS_OP_N, CUBLAS_OP_T, N, K, M, dy, CUDA_R_16BF, N, x, CUDA_R_16BF, K, beta, dw, CUDA_R_32F, N);
 }
 // y[M, N] = x[M, K] W + b, (relu), on cuBLASLt with the bias - and the relu - in the GEMM's epilogue (bindcraft2's

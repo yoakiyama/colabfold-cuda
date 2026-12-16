@@ -56,9 +56,11 @@ Barnase-barstar from its two sequences folds to **0.584 A, ipTM 0.92**, against 
 alignment, and the search takes 3.5 s of a 5.7 s command. It sends the sequences to
 api.colabfold.com, so it is a flag, never a default.
 
-`--model` is `model_1_ptm` (default) or `model_1_multimer_v3`, the two the page publishes whole
-(models 2-5 are published as int3 deltas on them: `af2 --bundle=../../model --delta=../../model-mono-3-delta
-` reads one as the page does, bit-exact against shared/bundles/delta-tensor-store.js), and `./cf-af2` folds with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
+🔴 **Since 2026-12-16 `./cf-af2` reads only af3-any-model's `alphafold2/<model>.bin.zst` - DeepMind's ten checkpoints as
+published, every model whole - through the same weight walk; the page bundles and `--delta` below are gone.** The record:
+`--model` was `model_1_ptm` (default) or `model_1_multimer_v3`, the two the page publishes whole
+(models 2-5 are published as int3 deltas on them: `af2 --weights=../../model --delta=../../model-mono-3-delta
+` read one as the page does, bit-exact against shared/bundles/delta-tensor-store.js), and `./cf-af2` folded with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
 once by `cpp/featurise/fetch-weights`), read as it is - its codes decoded on the device - through a
 WEIGHT WALK (cpp/featurise/af2_weights.h): the bundle's manifest names every tensor by its AlphaFold
 parameter path, and the walk derives from those names and shapes which strided parts of which bundle
@@ -66,10 +68,9 @@ tensors make each native one (the triangle projections and gates concatenated, t
 22-row single projections cut to 21). It replaced `af2/maps/*.map`, written offline by a value
 search over the checkpoints, and is byte-identical to all ten. The template
 torsions' chi tables are compiled in (`src/chi_tables.cuh`). Chains are joined by `:`. `--template`
-takes `<structure>:<chain>[@<query chain>][+...]` (PDB or mmCIF), each part aligned to its chain by
-the page's own `buildTemplate` in the atom37 layout and merged into the one slot AF2 takes, as the
-page builds it (`1brs.pdb:A+D` is A onto chain 0, D onto chain 1); `--template-search-chains=` with
-`--search` takes the search's best hit per listed chain, as the page's "from the MSA search" does,
+takes up to four comma-separated slots (PDB or mmCIF), tested by `python3 cpp/featurise/af2_template_gate.py`. Within each slot, `buildTemplate` aligns the
+parts to their chains in atom37 layout (`1brs.pdb:A+D` is A onto chain 0, D onto chain 1).
+`--template-search-chains=` with `--search` adds the best hit per listed chain to the first slot,
 and `--job=` reads an AlphaFold 3 job with the page's reader. `af2 --tolerance=<A>` stops early by
 the page's rule (ColabFold's compute_tol between passes, from the second on), and every fold writes
 AlphaFold 3's `<stem>_confidences.json` / `_summary_confidences.json` beside its PDB (expected PAE,
@@ -500,6 +501,63 @@ arms interleaved, three folds an arm, median of the repeats: **68 residues 225.4
 margin is inside the first fold's own spread. More than the 0-2% a card running none of the new kernels was expected
 to move, which is the translation-unit trap paying rather than costing for once.
 
+### A single sequence's outer product mean in a kernel of its own (2026-11-29)
+
+With one unmasked MSA row the update is `pair[i][j] += inv * (left[i] . T[.][j] + b)` with K = 32, so the work is the
+pair's read and write. It ran as a cuBLASLt bf16 GEMM into the bf16 pair, both f16 operands split in two to keep their
+bits (K 136), on a one-stage 256 x 128 tile: 47.5 us a call at 261 residues and 156 at 522, where ColabFold's Pallas
+kernel for the same step (`opm_update`) takes 21 and 110 - found by profiling the two side by side. `opmUpdate1K`
+(evoformer.cuh) feeds the f16 operands to the MMAs as they are, accumulates 16 x 128 outputs in f32 and adds the
+residual in f32: a block is 64 rows i of one column j. Warm folds, 4 passes, A100: 68 / 261 / 522 / 1,044 residues
+59.5 -> 57.5, 287.2 -> 279.7, 1058 -> 1045, 5205 -> 5165 ms; with an alignment unchanged (another path). 2 or 4 warps
+and 1, 2 or 4 columns a block are level. A determined fold moves 0.015 A (a 68-mer) and 6MRR 1.904 -> 1.907 A; the
+undetermined 5CAJ from its sequence 19.54 -> 18.98 A (pLDDT 31.3 -> 31.4), re-recorded.
+
+**The attention's blocks, a row's heads back to back** (`FA2_HEAD_FAST`, flashGrid2R's `sw < 0`; AF2's binary only).
+The projection interleaves the heads in each position's record, so a head's q, k, v and gate are 64-byte pieces - half
+of each 128-byte line it pulls. The grid ran one head's rows, then the next head's: by the time a row's second head
+ran, its lines had left L2. With the head the fast index the other halves are still there. Bit-identical (the same
+blocks in another order): 261 / 522 residues 279.7 -> 277.0, 1045 -> 1042 ms, 261 with a 512-row alignment (the MSA row
+and column attention take the same kernel) 1065.6 -> 1057.0; level at 68 and 1,044.
+
+**The wide pair kernels from 113 residues, not 80** (`AF2_WIDE_L`). Below, the small forms (triInK, triOutPK, the
+4-warp gridInK) are the faster set: 80 / 88 / 104 / 112 residues 68.8 -> 60.1, 74.4 -> 70.2, 79.2 -> 75.0,
+82.0 -> 77.7 ms; at 120 the wide forms lead (93.4 against 94.7). Undetermined folds move 0.06-0.13 A.
+
+**A pair kernel's time is a staircase in the pair's size** - measured, nothing taken. The blocks an SM holds are few
+(triIn256K four of 128 rows, 432 on the card), a wave of them takes one block's latency whether full or not, and the
+blocks left over start only when the first wave ends: triIn256K takes 70 us at 421 blocks (232 residues) and 97 at 450
+(240), then nothing more until 648; triangleOutK steps at 864 and 1,296 blocks, gridInK at 540 and 675. A fold: 232 /
+240 residues 212 / 242 ms, 256 / 264 260 / 280, 288 / 296 311 / 341. A work queue would not change it (the leftover
+tiles still wait for a slot), only tiles a fraction the size would, and those lose more than they save (the 64-row
+triangle input kernel above).
+
+Not taken, measured the same day: the triangle input kernel on 64-row blocks or 8 warps for a mid-sized pair (261
+residues 287.2 -> 288.7 and 294.1 ms), and the attention's leftover queries (n mod 64) on a one-tile-a-warp launch of
+their own (261 residues 279.8 -> 296.3 ms, 522 1045 -> 1090: a second launch cannot overlap the first, and its blocks
+walk every key alone - Pallas gets this from one launch with a branch on the block index).
+
+**A single sequence's MSA track** (2026-11-29, from colabfold-kernels' `small.py`, where the idea was found).
+Two changes. The column attention's one-key shortcut - its softmax over one key is 1, so the output is the gated
+value: a value-and-gate GEMM and the output kernel's VG form, no attention kernel - ran only past 262 residues and now
+runs at every length (68 residues 57.7 -> 57.1 ms, 128 95.2 -> 93.4, 256 259.3 -> 255.8, 261 277.0 -> 274.3). And up
+to 128 residues the MSA's GEMMs run in `smallGemmK` (smallmsa.cuh): a block owns one 16-column tile of the weight
+and 32 rows, so the weight is read once across the grid - the q/k/v/gate projection 6.4 -> 5 us at 72 rows, the
+value-and-gate GEMM 6 -> 4.3, the transition's two 14.9 -> 14.0; the column attention emits the transition's
+LayerNorm'd rows f16 for it. Together: 68 residues 57.7 -> 55.9 ms, 80 60.1 -> 58.3, 96 71.5 -> 69.9, 112 77.7 -> 75.7.
+Past 128 rows cuBLASLt's GEMMs are level (136, 168, 264 rows) or ahead (528: 1043.6 -> 1048), so the kernel stops
+there. 🔴 It pays far less here than in Pallas (57 -> 52.5 ms at 68 residues there), where what it replaced was a
+GEMM and two or three elementwise kernels a projection; here each was one cuBLASLt GEMM already. Measured on the way:
+the LayerNorm inside the kernel (7.8 us, every column block norming its rows again, against 2.7 + 5 apart), bf16
+rows converted in the kernel (8.6 against 5.6 us from f16 rows), 1,024-wide rows loaded and stored a chunk at a time
+(15.5 us; 8.4 by asynchronous copies), two and four column tiles a block, and 64 rows a block - each level or behind.
+
+Not taken, 2026-11-29 (the step from 232 to 240 residues is three kernels going from four blocks an SM to five:
+triIn256K 70 -> 97 us, gridInK 67 -> 81, triangleOutK 57 -> 71): the triangle input kernel on three row tiles a warp
+(192-row blocks, three seated: 232 / 240 / 248 / 256 / 296 residues 211.6 -> 224.4, 240.6 -> 242.0, 251.3 -> 252.3,
+258.0 -> 260.5, 338.5 -> 349.5 ms; only 288 gains, 309.9 -> 305.8), and its rows normed a round at a time (25 KB a
+block, six seated: 211.6 -> 213.4, 240.6 -> 245.1, 251.3 -> 256.0, 258.0 -> 262.8, 261 residues 277 -> 282).
+
 ### CUDA graphs from two passes, captured behind the pass before (2026-10-26)
 
 Every pass after the first replays one graph of its ~1,500-1,700 kernels, which closes the gaps between launches - ~2 ms
@@ -840,3 +898,126 @@ On an A100 (40 GB), model_1_ptm, 4 passes with early stop off, 512:1024 alignmen
 
 Longer chains keep the lead: 2,610 residues in 61.0 s against ColabFold's 178.1 s. Sequence to PDB in a cold process
 is 0.59 s for 6MRR and 2.47 s for 5CAJ with its 7907-row alignment.
+
+**The attention's output projection kept resident** (2026-11-29, `gridOutPK`; the idea from colabfold-kernels'
+persistent triangle input kernel). A block stages the 35 KB weight once and walks 128-row tiles, the grid what the card
+seats (two 8-warp blocks an SM), where a block a tile restaged the weight for every 17 KB of rows. A warm pass's calls
+on the A100: 192 residues 29.5 -> 26.6 us, 224 37.3 -> 34.8, 256 46.5 -> 42.8, 320 68.5 -> 67.4, 448 126.1 -> 121.7,
+522 169.8 -> 163.6; folds 261 / 522 / 1,044 residues 273.9 -> 273.5, 1043 -> 1040, 5171 -> 5150 ms, 261 with an MSA
+1059 -> 1053. Bit-identical (the gate's served arm 0.0000 A). Other shapes at 224 / 256: 4 warps at three blocks an SM
+34.3 / 44.5, 4 warps with the next tile's rows in flight (two an SM) 35.0 / 43.6, 2 warps 37.1 / 47.3. Pallas's
+(not persistent) is still 36.6 at 256.
+
+Not taken, the same idea for the triangle input kernel (`triIn256K`: 69.8 us at 224 residues, 102.6 at 256). Its
+weight is 160 KB, so a resident block holds a group of the 20 weight steps and every row is read once a group:
+- rows LayerNorm'd in the kernel, once a group: 5 groups 138 / 167 us (8 warps, two blocks an SM), 144 / 176 (4 warps,
+  three), 4 groups 156 / 196, 2 groups 124 / 155 (one 8-warp block an SM) - a row's LayerNorm costs about four weight
+  steps;
+- rows LayerNorm'd once by a pre-pass (15 / 21 us) and copied in: 5 groups 81 / 99 us, 4 groups 99 / 125, 2 groups
+  90 / 113, 10 groups 108 / 138 - before the pre-pass, level with the stepped kernel at best: the rows cross the
+  memory bus once a group;
+- five blocks an SM of the kernel as it is (540 seats, 256 residues in one wave; rounds for the rows, 102 registers a
+  thread): 134 us at 240 residues, 141 at 256 - the registers spill.
+Pallas's kernel gets under the step (93 us at 256) with two groups, raw bf16 rows by asynchronous copy into a bf16
+MMA, the LayerNorm folded into the weights, and the gating linear left to its output kernel; it is behind at a full
+wave (75 against 70 at 224).
+Nor the triangle's output kernel in its resident form on the wide path (`triOutPK` at 8 warps for `triangleOutK`: one
+70 KB-weight-and-tile block an SM against four): 256 residues 255.4 -> 257.9 ms.
+
+**More on the triangle input kernel's blocks, nothing taken** (2026-11-29, A100).
+- Fewer blocks an SM past the first step (`triIn256K` asked for more shared memory): three an SM 98.6 / 102.3 us at
+  240 / 256 residues (four: 97 / 102.6), two 128.7 / 134.9. The step is throughput, not a lone block's latency.
+- A small pair (68 residues, `triInK` 20.2 us a call against Pallas's 16.1): the weight's 20 steps split over column
+  groups, each block holding its group whole, so a block has 4-10 serial steps where it had 20. In one wave of blocks:
+  5 groups of 8-warp blocks 19.2 us (the fold 55.9 -> 55.6 ms, inside the spread), 4 groups 20.6, 2 groups 21.4,
+  4 groups at two row tiles a warp 23.3; wherever the blocks outnumber the seats (96 residues, or 4-warp blocks at 68)
+  27.7-51 us. The weight steps are not what a small block waits for.
+- `triInK` at 2 warps (162 blocks at 68 residues) 22.3 us, the fold 55.9 -> 56.8 ms; `MIN_BLOCKS` 108 (the attention's
+  projections at 2 warps) 55.9 -> 58.6.
+
+**A single sequence's column attention, the gate in the small GEMM** (2026-11-30). With one key the column attention's
+output is the gated value times the output weight; `outLn16K`'s gated form took that at 11.8 us a call at 68 rows
+(a 128 KB weight streamed through each 16-row block in eight stages) after the value-and-gate GEMM's 4.9. Now, to 128
+residues: `smallGemm`'s `SM_GATE` (the weight tiled eight value columns then their eight gates, so a thread holds a
+channel's value and gate: 4.2 us), `SM_ADD` for the output projection (4.6) and `layerNormVK` for the transition's
+rows (2.6) - 16.7 -> 11.4 us. 68 / 96 / 128 residues 55.9 -> 55.0, 69.9 -> 69.3, 93.3 -> 92.3 ms. The gated value is
+f16 where it was bf16 (6MRR 1.900 -> 1.898 A).
+
+**A small pair's triangle input kernel in warp SETS** (2026-11-30, `triInSK`). Nsight Compute on `triInK` at 68
+residues: one 4-warp block an SM, a warp per scheduler, issuing an instruction every 4.4 cycles (77% of cycles no
+warp eligible, the top stall a fixed-latency dependency - its own chain of MMAs). The card is idle; a call is one
+warp's chain. So a block is four row tiles times SETS sets of warps: the rows LayerNorm'd once by all of them, then
+set k takes the weight's steps k, k + SETS, ... through stages of its own - a warp's chain 20 / SETS steps and
+16 / SETS rows of LayerNorm. (Splitting the columns over BLOCKS, above, repeated the LayerNorm in every block and did
+not pay.) Four sets while every 64-row block has an SM to itself (to 83 residues), two while an SM seats three (to
+144), on the small forms' path and the wide one's: a call at 68 residues 20.2 -> 14.5 us; the fold 68 / 80 / 88 / 96 /
+104 / 112 residues 55.0 -> 52.8, 57.5 -> 55.2, 70.2 -> 63.7, 69.3 -> 65.7, 75.0 -> 69.2, 77.7 -> 71.4 ms, 120 / 128 /
+136 / 144 90.6 -> 86.8, 92.3 -> 88.3, 103.0 -> 99.1, 104.1 -> 100.8. Bit-identical (the same arithmetic a row). Past
+its one wave it is worse than what it replaces: 128-row blocks of two sets 94.2 at 128 residues, 118.8 at 160
+(streaming kernel 116.8). `AF2_WIDE_L` stays 113: the wide forms at 96 / 104 / 112 residues 66.8 / 70.2 / 72.1.
+The remaining step at 113-120 residues (71.4 -> 86.8 ms) is the other kernels' first wave: gridInK 113 blocks on 108
+seats, triOutPK 113 tiles on 108 blocks.
+
+**...and the triangle attention's input projection** (`gridInSK`, the same day): four sets of 32-column chunks while
+a 64-row block has an SM to itself, two to 2.5 blocks an SM; set 0 makes the pair bias after its chunks. A call at 68
+residues 16.3 -> 12.0 us; the fold 68 / 96 / 112 / 128 residues 52.7 -> 51.2, 65.7 -> 65.3, 71.4 -> 71.1,
+88.3 -> 87.2 ms (144: 100.8 -> 101.3 with it, so it stops before). Bit-identical.
+
+**...and the pair transition** (`fusedTransitionSK`, the same day): four sets each a quarter of the intermediate's 32
+chunks, into f16 accumulators of their own, the sets' sums added in f32 with the bias and residual. Only where a
+block has an SM to itself (to 83 residues): a call at 68 residues 23.9 -> 18.6 us, the fold 51.2 -> 50.5 ms (6MRR
+1.898 -> 1.899 A: a set's f16 running sum is a quarter as long). Two sets at two or three blocks an SM lose: 96 / 112
+/ 128 / 144 residues 65.3 -> 66.5, 71.1 -> 71.9, 87.2 -> 89.9, 100.9 -> 103.1 ms.
+
+**...and the two output kernels** (`triOutSK`, `gridOutSK`, the same day), where a 64-row block has an SM to itself:
+two warp sets, a set a half of the output columns and its own epilogue (the triangle's centre norm four lanes a row
+where it was two). The triangle's output kernel 12.9 -> 12.0 us a call at 68 residues (four sets 50.6 ms a fold against
+two's 49.7), the attention's output projection 7.2 -> 6.8; the fold 50.2 -> 49.5 ms, 80 residues 52.3 -> 51.8.
+With all five kernels in sets a 68-residue pass is 12.7 ms of kernels where it was 14.3 (Pallas 12.8).
+
+**Review fixes** (2026-11-30, an independent read of 389cd47..8d8741c). Four changes, every gate green after them and
+no timing moved (AF3 6MRR's trunk 68.5-68.9 ms, Boltz-2 103-104; AF2 and ESMFold2 as before):
+- `fusedTransitionSK`'s SwiGLU form (AF3's) handed each warp set's f32 sum to set 0 rounded to f16 - a rounding the
+  one-set kernel never made, and +inf past 65504. The sets' sums now go over in the accumulators' own type (f32 for
+  AF3, f16 for AF2's f16 accumulators): 101 KB a block, still one an SM.
+- `gridOutPersist` only for a bf16 pair at 128 channels, as measured: the f32 pair's form spills (192 bytes of stack
+  at the block's 128 registers) and the 64-channel template stack's was never timed.
+- ESMFold2's fused threshold (`fused256MinTokens`, ef2/src/fused256.cuh) is 60 only where the small-pair forms take
+  every length from 60 to 79 (100 SMs or more, the forms fitting), else 80: it also decides EF2_Z16, the trunk's pair
+  in bf16, so a T4 or an L4 - where the forms do not run - had taken a different trunk and slower kernels at 60-79.
+- The single-sequence column attention's old SM_LIN + outLn16K arm removed: unreachable since the SM_GATE form, whose
+  condition its own outer condition implies.
+Checked and not a problem: on a B200 `gridInSets` cannot shadow the tcgen05 projection (that one needs the e4m3 k/v
+buffers, which `gridInSets` refuses). The T4 build (all three ports at sm_75) compiles.
+- ...and the small-pair kernels in warp sets and gridOutPK taken on compute capability 8.0 only (`smallSetsCard`,
+  af3/src/fusedtriangle.cuh): every number above is an A100's, and elsewhere they had replaced kernels tuned on that
+  card (an RTX PRO 6000's 16-warp forms, an L4's, a B200's) with nothing measured. ESMFold2's threshold is 60 there and
+  80 elsewhere. The A100 unchanged (68 / 128 residues 49.5 / 87.2 ms, ESMFold2's trunk at 68 / 80 tokens 23.0 / 24.8,
+  AF3 6MRR's 68.0); every gate green.
+
+
+## Moved from the README (2026-11-30)
+
+From the introduction:
+
+It is held stage by stage to a JAX AlphaFold 2 reference on exactly the same input, and its features are byte for byte
+the ones the LocalFold website builds.
+
+The section "On Colab and the website":
+
+## On Colab and the website
+
+LocalFold's Colab backend folds with this binary: its worker (`python/localfold/worker.py` in the LocalFold
+repository) keeps the model resident (`cf-af2 - --serve=<dir>`) and streams every pass to the page.
+
+The section "Gate" (the README keeps it without the reference-dump clause):
+
+`python3 af2/gate.py` folds six cases (6MRR from its sequence; 5CAJ from its sequence, with its alignment and with its
+crystal as a template; 1BRS A:D from its sequences and with its crystal), scores them against the deposited structures and holds them to `gate-baseline.json`; it also
+checks every local reference dump it finds against its bounds. `python3 af2/gate.py --write` re-records the baseline
+after a deliberate change. The baseline is the machine's own.
+
+The closing pointer:
+
+Development notes - what was measured, tried, taken and not taken, the kernels, memory, exactness tables and the
+traps: [dev/af2.md](../dev/af2.md).

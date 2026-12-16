@@ -68,7 +68,7 @@ __global__ void mulVecBwdK(const real* x, const real* v, const real* dy, real* d
   if (c >= C) return;
   real s = 0;
   for (size_t r = 0; r < rows; ++r) { s += dy[r * C + c] * x[r * C + c]; dx[r * C + c] += dy[r * C + c] * v[c]; }
-  dv[c] += s;
+  if (dv) dv[c] += s;   // (frozen weights: null)
 }
 // y = sigmoid(g + gb) * x (+ s);  the adaLN combine and the out gate, and their backward
 __global__ void sigGateK(const real* g, const real* gb, const real* x, const real* s, real* y, size_t rows, int C, bool add) {
@@ -458,7 +458,7 @@ inline void ef2Backward(Ef2Denoiser& m, const Ef2Batch& b, const Ef2Save& s, con
   real* dnoise = ARENA.zeros(Ct); colSum(dnoise, dsingle, T, Ct);
   real* dfourN = ARENA.get(m.nf); m.noiseProj.backward(s.fourN, dnoise, dfourN, 1);
   real* dfour = ARENA.get(m.nf); lnBackward(m.noiseLn, s.lnoise, dfourN, dfour, 1, false);
-  fourierBwdK<<<blocks(m.nf), 256, 0, STREAM>>>(m.fw.w, m.fb.w, s.tn, dfour, m.fw.g, m.fb.g, m.nf);
+  if (m.fw.g) fourierBwdK<<<blocks(m.nf), 256, 0, STREAM>>>(m.fw.w, m.fb.w, s.tn, dfour, m.fw.g, m.fb.g, m.nf);
   real* dsinN = ARENA.get((size_t)T * m.Si); m.sProj.backward(s.sinN, dsingle, dsinN, T);
   if (dsInputs) lnBackward(m.sInLn, s.lsin, dsinN, dsInputs, T, true);
   else { real* t = ARENA.get((size_t)T * m.Si); lnBackward(m.sInLn, s.lsin, dsinN, t, T, false); }

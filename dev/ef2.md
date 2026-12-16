@@ -26,7 +26,7 @@ ligands, SMILES and modified residues included - writing the same files byte for
 Beside it every fold writes AlphaFold 3's `<stem>_confidences.json` (the expected PAE, `token_plddts`,
 the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as af3 does -
 what the CUDA backend (python/localfold/worker.py) hands the page. The 300M checkpoint folds through the
-same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-300m-int3`; `./cf-ef2
+same binary (`--weights=<af3am-esmfold2_lm300m> --esmc-weights=<af3am-esmc_300m>`; `./cf-ef2
 --out=x.pdb --model=ef2-fast-300m --job=<job.json>`).
 
 ## From the guide
@@ -69,7 +69,9 @@ The input options are af3's exporter's, resolved the same way:
 All nine of AlphaFold 3's loadable example jobs fold. On the covalent KRAS/sotorasib job, Cys12 SG to
 the ligand's C25 is 1.73 Å: bonded, through the declared bond.
 
-`./cf-ef2` (`bash build.sh ef2` builds it) reads the page's own published bundles as they are - the int5
+🔴 **Since 2026-12-16 `./cf-ef2` reads only af3-any-model's files** (`esmfold2/<name>.bin.zst` and `lm/esmc*.bin.zst`,
+int8 by default, through `ef2/src/walks.inc` and `small_walk.cuh`); the paragraph below is the record. `./cf-ef2` read
+the page's own published bundles as they are - the int5
 trunk and the int3 ESM-C, fetched once by `cpp/featurise/fetch-weights` from their Hugging Face remotes, 0.35 GB:
 their codes go to the device and are decoded there (af3's `Model::loadBundle`; bit-identical to
 decoding them on the host, and the load is 127 against 241 ms for the float32 file).
@@ -610,3 +612,53 @@ On an A100, warm, `ef2-fast-600m`:
 | sampler, 11 steps | 28 ms | 48 ms |
 | confidence | 4 ms | 18 ms |
 | sequence to PDB, cold process | 0.64 s | 0.99 s |
+
+**The triangle's input kernel in warp sets at a small pair** (2026-11-30; dev/af2.md has the reasoning). From 80
+tokens the trunk ran `triIn256K` at about one 4-warp block an SM (96 tokens: 72 blocks, 65.6 us a call, each warp two
+row tiles and all 40 weight steps). `triInSK` at 256 channels: 64-row blocks of two 4-warp sets while each has an SM
+to itself (to 83 tokens), else 128-row blocks of two 8-warp sets while those do (to 117 tokens). The trunk, warm
+(`~/af2bench/e2b.py`, ef2-fast-600m): 80 / 96 / 112 tokens 33.1 -> 27.4, 36.3 -> 34.3, 38.7 -> 36.9 ms. Two 64-row
+blocks an SM lose to the 128-row form (96 / 112: 36.8 / 39.3). With it the fused trunk beats the unfused one from
+about 64 tokens, so `FUSED256_MIN_TOKENS` is 66 where it was 80: at 40 / 56 / 68 / 76 tokens fused 23.9 / 24.5 / 26.4 /
+27.2 ms against unfused 13.3 / 18.7 / 27.8 / 30.8. Not done: the same for `transitionUpK` (90 us a call at 96 tokens)
+and `triangleOutK` at 256 channels (43 us), both at one block an SM there.
+
+**...and the other two fused kernels** (the same day): `triOutWK` (the triangle's output kernel in warp sets with the
+weight streamed in 16-column tiles a set - 135 KB of it cannot be held whole as `triOutSK` holds 128 channels') and
+`transitionUpSK`, both two sets of 4 warps on 64-row blocks while each has an SM to itself (to 83 tokens). The trunk,
+warm: the output kernel 68 / 80 tokens 26.3 -> 25.1, 27.3 -> 26.0 ms; the up projection 25.2 -> 22.9, 26.0 -> 24.7.
+Their 128-row forms lose (output 96 / 112 tokens 34.9 / 39.7 against 34.3 / 36.6; up projection 34.2 / 37.7 against
+34.4 / 36.8), and four sets are level with two. `FUSED256_MIN_TOKENS` 66 -> 60 (fused against unfused at 40 / 48 / 56 /
+64 tokens 19.9 / 20.2 / 20.5 / 21.5 against 13.4 / 15.9 / 19.1 / 22.7). The trunk now, warm, against the start of the
+day: 68 / 76 / 80 tokens 27.8 -> 23.1, 30.8 -> 24.3, 33.1 -> 24.9 ms; 96 / 112 36.3 -> 34.3, 38.7 -> 36.8; 128 unchanged
+(57). A step is left at 84 tokens (24.9 -> 33.5 ms), where the 64-row blocks stop fitting one an SM.
+
+## Moved from the README (2026-11-30)
+
+From the introduction (the README keeps a one-sentence summary of what the references are):
+
+It runs ESM-C and ESMFold2's language-model shim, the inputs embedder (a sliding-window atom transformer), the
+24-block pair trunk over four passes, the diffusion module with its EDM sampler, and a confidence head. It is held
+stage by stage to the references on exactly the same input: the trunk and sampler to biohub's own forward (the `esm`
+package), the confidence head to Synthyra's `ConfidenceHead` (biohub ships the checkpoint without a head; Synthyra
+trained one on the same frozen trunk). Its features are byte for byte the ones the LocalFold website builds.
+
+The section "On Colab and the website":
+
+## On Colab and the website
+
+LocalFold's Colab backend folds with this binary: its worker (`python/localfold/worker.py` in the LocalFold
+repository) keeps the model resident (`cf-ef2 - --serve=<dir>`) and streams the trunk's contacts and every sampler
+frame to the page.
+
+The section "Gate" (the README keeps it without the reference-dump clause):
+
+`python3 ef2/gate.py` folds eight cases on the published weights - proteins, a complex, a ligand with a modified
+residue, a DNA duplex, an RNA hairpin and AlphaFold 3's KRAS/sotorasib job - scores them against the deposited
+structures and CCD bond ideals, and holds them to `gate-baseline.json`; it also checks every local reference dump it
+finds against its bounds. `python3 ef2/gate.py --write` re-records the baseline after a deliberate change.
+
+The closing pointer:
+
+Development notes - what was measured, tried, taken and not taken, the kernels, start-up, memory, exactness tables,
+the released models' internals and the traps: [dev/ef2.md](../dev/ef2.md).

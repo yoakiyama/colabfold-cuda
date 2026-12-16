@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <set>
 #include <fstream>
 #include <functional>
@@ -40,11 +42,12 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "../../cpp/featurise/weights_dir.h"   // --weights=, and its old spellings rewritten
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
-  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
+  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); lfExit(1); } } while (0)
 #define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
-  fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, __FILE__, __LINE__); exit(1); } } while (0)
+  fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, __FILE__, __LINE__); lfExit(1); } } while (0)
 
 using half = __half;
 inline LF_TLS cublasHandle_t H;
@@ -64,6 +67,34 @@ inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l
 #ifndef LF_LOG_DECLARED
 namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread = false; }
 #endif
+// 🔴 A FATAL ERROR ENDS THE PROCESS WITH _exit, AND A SERVED JOB'S .done SAYS SO FIRST. exit() runs the static
+// destructors and the CUDA runtime's teardown while other threads - a background weight upload, the frame tap, --multi's
+// folds - still run and hold their locks, and it can hang there: a Mol-1 server on a GH200 printed "out of device memory"
+// for its second job and then neither exited nor answered for two hours, its client waiting on a .done nobody wrote.
+// lfExit flushes the job's log, writes the job's .done with the code (serveJobs sets lfdone::path for the job it runs),
+// and _exits - so a client sees a failed job at once, and served.py the process gone. The job's log is also copied to the
+// process's own stderr (lfdone::console): cf-ef2 --batch's client is a thread of this process, and ends with it.
+namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int console = -1; }
+[[noreturn]] inline void lfExit(int code) {
+  fflush(stdout); fflush(stderr);
+  if (!lfdone::path.empty()) {
+    std::string tmp = lfdone::path + ".tmp";
+    if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "%d\n", code); fclose(f); rename(tmp.c_str(), lfdone::path.c_str()); }
+  }
+  if (lfdone::console >= 0) {
+    std::ifstream log(lfdone::log);
+    for (std::string line; std::getline(log, line);) dprintf(lfdone::console, "%s\n", line.c_str());
+  }
+  _exit(code);
+}
+
+// a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
+// crashed the process when --out named a folder that did not exist)
+inline FILE* openOut(const std::string& path, const char* mode) {
+  FILE* f = fopen(path.c_str(), mode);
+  if (!f) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+  return f;
+}
 // ---------------------------------------------------------------- process settings
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
 // port's main - before --gpus forks the ranks (each inherits them) and before anything reads one - and read through
@@ -75,12 +106,20 @@ struct ProcessSettings {
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
-// Both taken out of argv (argc and argv rewritten), whichever port's command line it is.
-inline void processSettings(int& argc, char** argv) {
+// Both taken out of argv (argc and argv rewritten), whichever port's command line it is. fp8ByDefault false: a port
+// whose FP8 forms are off unless asked for (BioEmu2: its FP8 is the trunk's, which every sample of a job is conditioned
+// on, so its error moves the whole ensemble - issue #19), and --fp8 asks; --no-fp8 is then the default, still accepted.
+// Every other port leaves --fp8 in argv, where its parser refuses it by name.
+// The weights flags' old spellings (--bundle=, --int8=, --fold-bundle=, --esmc-bundle=, --esm-bundle=) are rewritten to
+// --weights=, --esmc-weights= and --esm-weights= here too, so no port's parser lists them (cpp/featurise/weights_dir.h).
+inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
+  lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
+  s.noFp8 = !fp8ByDefault;
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
+    else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
     else argv[kept++] = argv[i];
   }
@@ -105,16 +144,35 @@ inline cudaMemPool_t scratchPool() {
   }();
   return pool;
 }
+// ...and a pool of its own for what outlives a stage (poolAllocT: the modules' weight caches made on first use, the
+// recycled pair): cut from the scratch pool, each such buffer pinned the chunk it landed in among a stage's scratch, so
+// that chunk could never be given back however much of it fell idle
+inline cudaMemPool_t heldPool() {
+  static LF_TLS cudaMemPool_t pool = [] {
+    cudaMemPoolProps props = {};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.location.type = cudaMemLocationTypeDevice;
+    CK(cudaGetDevice(&props.location.id));
+    cudaMemPool_t p; CK(cudaMemPoolCreate(&p, &props));
+    uint64_t never = ~0ull; CK(cudaMemPoolSetAttribute(p, cudaMemPoolAttrReleaseThreshold, &never));
+    return p;
+  }();
+  return pool;
+}
 inline size_t poolIdle() {
   // (a pool may not be asked while a stream captures - a recycle pass asks roomFor as it is captured - so there the
   // last answer, which the eager pass it repeats was given)
   static LF_TLS size_t last = 0;
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
   if (capturing != cudaStreamCaptureStatusNone) return last;
-  uint64_t reserved = 0, used = 0;
-  CK(cudaMemPoolGetAttribute(scratchPool(), cudaMemPoolAttrReservedMemCurrent, &reserved));
-  CK(cudaMemPoolGetAttribute(scratchPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-  return last = reserved > used ? reserved - used : 0;
+  size_t idle = 0;
+  for (cudaMemPool_t p : {scratchPool(), heldPool()}) {
+    uint64_t reserved = 0, used = 0;
+    CK(cudaMemPoolGetAttribute(p, cudaMemPoolAttrReservedMemCurrent, &reserved));
+    CK(cudaMemPoolGetAttribute(p, cudaMemPoolAttrUsedMemCurrent, &used));
+    idle += reserved > used ? reserved - used : 0;
+  }
+  return last = idle;
 }
 inline LF_TLS uint64_t MEM_GEN = 1;
 // ---------------------------------------------------------------- scratch pages
@@ -146,7 +204,7 @@ inline const Calls& calls() {
 #else
       CK(cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q));
 #endif
-      if (q != cudaDriverEntryPointSuccess || !*fn) { fprintf(stderr, "the driver has no %s\n", name); exit(1); }
+      if (q != cudaDriverEntryPointSuccess || !*fn) { fprintf(stderr, "the driver has no %s\n", name); lfExit(1); }
     };
     get("cuMemAddressReserve", (void**)&v.reserve); get("cuMemAddressFree", (void**)&v.addrFree);
     get("cuMemCreate", (void**)&v.create); get("cuMemRelease", (void**)&v.release);
@@ -180,6 +238,23 @@ inline void trim() {     // (every kept buffer unmapped, and the idle pieces bac
   for (auto h : IDLE) calls().release(h);
   IDLE.clear();
 }
+// 🔴 ...AND THE CARD ITSELF KEPT FREE BESIDE THEM: idle and kept pieces count as free memory (deviceMemInfo), so every
+// size the fold chose saw them as room - but some of what a fold needs comes from the driver alone, never from these
+// pieces: a kernel's code loaded on its first launch (CUDA loads modules lazily), and the runtime's own allocations.
+// Protenix-2 at 4,160 tokens on a 40 GB A100 held 25.9 GB of idle pieces with 0.21 GB of the card free, and the first
+// launch of its single track's kernels failed - "CUDA unknown error before stage single" (or "out of memory"), and
+// only where the host ran ahead of the device: with every stage synchronised it folded (2026-12-01). So the card keeps
+// CARD_FREE_KEPT free of them: given back to it after each synchronised release, and asked of it before a new piece
+static constexpr size_t CARD_FREE_KEPT = (size_t)1 << 30;
+inline size_t cardFree() { size_t f, t; CK(cudaMemGetInfo(&f, &t)); return f; }
+inline void releaseIdle(size_t want) {     // (idle pieces back to the card until it has `want` free)
+  while (!IDLE.empty() && cardFree() < want) { calls().release(IDLE.back()); IDLE.pop_back(); ++MEM_GEN; }
+}
+inline void keepCardFree() {     // (the caller has waited for the device: nothing reads a kept buffer)
+  if (cardFree() >= CARD_FREE_KEPT) return;
+  releaseIdle(CARD_FREE_KEPT);
+  while (cardFree() < CARD_FREE_KEPT && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); releaseIdle(CARD_FREE_KEPT); }
+}
 inline void giveBack(void* p) {    // (the caller has waited for the device: nothing reads it)
   Buf& b = BUFS[p];
   b.kept = true; KEPT.emplace(b.span, p); ++MEM_GEN;
@@ -199,19 +274,21 @@ inline cudaError_t take(void** p, size_t bytes) {
   Buf b{span, {}};
   while (b.held.size() < n) {
     if (!IDLE.empty()) { b.held.push_back(IDLE.back()); IDLE.pop_back(); continue; }
+    // (a new piece would leave the card short: a kept buffer's pieces first - nothing reads one, its caller waited)
+    if (!KEPT.empty() && cardFree() < PAGE + CARD_FREE_KEPT) { unmapKept(std::prev(KEPT.end())); continue; }
     CUmemGenericAllocationHandle h;
     CUresult r = c.create(&h, PAGE, &prop, 0);
     if (r == CUDA_ERROR_OUT_OF_MEMORY && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); continue; }   // (the largest kept one's)
-    if (r == CUDA_ERROR_OUT_OF_MEMORY) { CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); r = c.create(&h, PAGE, &prop, 0); }
+    if (r == CUDA_ERROR_OUT_OF_MEMORY) { CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0)); r = c.create(&h, PAGE, &prop, 0); }
     if (r != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
     b.held.push_back(h);
   }
   CUdeviceptr base = 0;
   if (c.reserve(&base, span, PAGE, 0, 0) != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
   for (size_t i = 0; i < n; ++i)
-    if (c.map(base + i * PAGE, PAGE, 0, b.held[i], 0) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: map failed\n"); exit(1); }
+    if (c.map(base + i * PAGE, PAGE, 0, b.held[i], 0) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: map failed\n"); lfExit(1); }
   CUmemAccessDesc a{}; a.location = prop.location; a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  if (c.access(base, span, &a, 1) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: access failed\n"); exit(1); }
+  if (c.access(base, span, &a, 1) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: access failed\n"); lfExit(1); }
   *p = (void*)base; BUFS[*p] = std::move(b); ++MEM_GEN;
   return cudaSuccess;
 }
@@ -224,10 +301,8 @@ inline void scratchFree(void* p) {
 // cudaMemGetInfo is the CARD's free memory, which another process moves between the two - a chunk sized larger in
 // the capture than in the pass that sized its scratch killed the fold ("scratch slot.0 grows inside a graph
 // capture", rosettafold3 beside three other folding processes, 2026-10-31; alone the same fold is clean)
-// The memory a fold may use (AF3's --memory=GB, memBudget): every question of free memory is asked of it - what this
-// process holds counted from the card's free memory when the budget was set - so a fold on a large card decides as it
-// would on a card of that size. 0: the card's
-inline LF_TLS size_t MEM_BUDGET = 0, MEM_FREE0 = 0;
+// A --memory budget's reservation: the card's free memory beyond the budget, held as one allocation (memBudget)
+inline LF_TLS size_t MEM_BALLAST = 0;
 // ...and what is kept spare beside a whole form: a fixed amount where a port sets one (AF3), the card's fractions where
 // it does not (AF2, ESMFold2) - an eighth of the card kept 5 GB spare on a 40 GB A100 and 12 on a 96 GB card, which at
 // 256 tokens declined three whole forms of under 1 GB together with 4 GB free (1.03x that fold)
@@ -265,18 +340,28 @@ inline void deviceMemInfo(size_t* f, size_t* t) {
   if (lastT != 0 && lastGen == MEM_GEN) { *f = lastF; *t = lastT; return; }
   CK(cudaMemGetInfo(f, t));
   const size_t idle = poolIdle() + pages::idle();
-  const size_t driverFree = *f;
   if (const size_t available = unifiedAvailable(); available > *f) *f = std::min(available, *t);
-  if (MEM_BUDGET) {     // (what this process holds, its pool's idle pages among it - on the driver's figure, which
-                        // memBudget's MEM_FREE0 is)
-    const size_t held = MEM_FREE0 > driverFree ? MEM_FREE0 - driverFree : 0;
-    *f = std::min(*f, MEM_BUDGET > held ? MEM_BUDGET - held : 0);
-  }
+  if (MEM_BALLAST) *t -= MEM_BALLAST;     // (a --memory budget: the card is the size it leaves, memBudget)
   *f += idle;
   lastF = *f; lastT = *t; lastGen = MEM_GEN;
 }
-inline void memBudget(size_t bytes) { size_t f, t; CK(cudaMemGetInfo(&f, &t)); MEM_FREE0 = f; MEM_BUDGET = bytes; }
-inline void trimPool() { ++MEM_GEN; CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); }
+// 🔴 A BUDGET IS A SMALLER CARD, NOT A SMALLER ANSWER TO "HOW MUCH IS FREE". It was that answer: free memory capped at
+// what the budget had left, which steered every choice the fold makes by asking, and limited nothing else - an
+// allocation past the budget simply succeeded, so the pool never met the refusal that, on a real card, makes it give
+// back its idle pages and retry. On a 97.8 GB GH200, 4,096 tokens under --memory=40 held 62.7 GB where a 40 GB A100
+// folds them in 39.3, and the A100 itself under --memory=30 held 40.2 (2026-12-01); and with more held than budgeted,
+// "free" (the pool's idle pages) outgrew the budgeted total and --mem printed 18446744073 GB in use. Now the memory
+// beyond the budget is taken from the card at once, as one allocation nothing touches: the driver refuses past the
+// budget, the fold takes the paths and the retries of a card that size, and the total it reports is that card's.
+inline void memBudget(size_t bytes) {
+  size_t f, t; CK(cudaMemGetInfo(&f, &t));
+  if (f <= bytes) return;     // (the card already has no more free than the budget)
+  void* p = nullptr;
+  if (lfMalloc(&p, f - bytes) != cudaSuccess) { fprintf(stderr, "--memory: could not set aside %.2f GB beyond the budget\n", (f - bytes) / 1e9); lfExit(1); }
+  MEM_BALLAST = f - bytes; ++MEM_GEN;
+  fprintf(stderr, "--memory: %.2f GB of the card's %.2f GB free set aside, %.2f GB left for the fold\n", MEM_BALLAST / 1e9, f / 1e9, bytes / 1e9);
+}
+inline void trimPool() { ++MEM_GEN; CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0)); }
 template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
   ++MEM_GEN;
   cudaError_t e = lfMalloc((void**)p, bytes);
@@ -287,24 +372,21 @@ template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
 // ---------------------------------------------------------------- the exported model
 struct Entry { char kind; size_t offset, length; double value; int seg; size_t devOffset = 0; int rec = -1; };
 
-// ---------------------------------------------------------------- a published bundle, read as it is
-// A page bundle (manifest.json and its shards, int5/int3/int8/float16/float32 as tools/quantize_af3.py
-// writes them) loads straight into a Model: its packed codes go to the device and are decoded there into
-// the float32 copy, so nothing is decoded on the host and no float32 file is ever written (ESMFold2's was
-// 2.9 GB from 0.35 GB of bundles, and a 2-vCPU Colab VM spent minutes making it). The decode is
-// shared/weights/dtype.js's, to the bit: code * scale + zero in double, rounded once to float32.
-struct BRec { int file; size_t byteOffset, scaleOffset, zeroOffset, elements, dst, first = 0; int kind, bits, block;
-               int round16 = 0, accumulate = 0, addRec = -1; size_t rows = 0; int rowBlocks = 0; };
-// kind: 0 float32, 1 float16, 2 int8 (symmetric), 3 packed int<bits> (asymmetric), 4 zeros (a map's `z`),
+// ---------------------------------------------------------------- af3-any-model's blobs, read as they are
+// A blob (<model>.<storage>.bin.zst: alphafold3.model.params' records, float32 / float16 / bfloat16 / int8 with its
+// scales) loads straight into a Model: decompressed once into record-aligned shards beside it, its bytes go to the
+// device and are decoded there into the float32 copy, so nothing is decoded on the host and no float32 file is
+// ever written.
+struct BRec { int file; size_t byteOffset, scaleOffset, elements, dst, first = 0; int kind, block;
+               size_t rows = 0; int rowBlocks = 0; };
+// kind: 0 float32, 1 float16, 4 zeros (a map's `z`),
 // 5 gathered (a map's `p` lines: parts of bundle tensors decoded into scratch, see GPart),
 // 6 int8 as af3-any-model's blobs store it (a float32 scale per CHANNEL of the last axis, `block` of them, and per
 //   BLOCK of rows: `rowBlocks` of the `rows`, ceil(rows / rowBlocks) rows each - its params.dequantise_int8),
 // 7 bfloat16 (a blob's uint16 bit patterns),
 // 8 a map's `c` line: literal values (byteOffset indexes Segment::consts) - stock AlphaFold 3's frozen Fourier
 //   embedding, a constant of its source that DeepMind's af3.bin.zst does not carry;
-// first: the element of the bundle tensor this entry starts at (a map's slice of a stacked tensor)
-// round16 / accumulate / addRec: a DELTA bundle's `addTo` tensor (shared/bundles/delta-tensor-store.js) - the
-// base's value rounded to float16, then the delta's decode added in float32 by the record addRec names
+// first: the element of the blob tensor this entry starts at (a map's slice of a stacked tensor)
 // A map's `p` line: one PART of a gathered tensor - a grid of up to 6 axes walked over the destination
 // (dst + sum i_k * dstStride_k) and one or two sources (srcOff + sum i_k * srcStride_k, into a bundle
 // tensor decoded whole into scratch). op: 'v' the source, 'x' the product of two (one float32 multiply,
@@ -341,7 +423,7 @@ bundleGatherK(const float* __restrict__ scratch, const GPartD* __restrict__ part
     out[d] = v;
   }
 }
-// A JSON value (enough of JSON for a manifest)
+// A JSON value (enough of JSON for a config.json)
 struct Json {
   enum T { NUL, BOOL, NUM, STR, ARR, OBJ } t = NUL;
   double num = 0; std::string str; std::vector<Json> arr; std::vector<std::pair<std::string, Json>> obj;
@@ -361,7 +443,7 @@ struct Json {
   }
   static Json value(const std::string& s, size_t& i) {
     ws(s, i); Json v;
-    if (i >= s.size()) { fprintf(stderr, "manifest: unexpected end\n"); exit(1); }
+    if (i >= s.size()) { fprintf(stderr, "JSON: unexpected end\n"); lfExit(1); }
     char c = s[i];
     if (c == '{') {
       v.t = OBJ; ++i; ws(s, i);
@@ -386,7 +468,7 @@ struct Json {
   }
 };
 // the decode, one tensor of the shard a blockIdx.y
-struct BDecode { unsigned long long src, dst, n, scale, zero, first, rows; int kind, bits, block, flags, rowBlocks; };   // flags: 1 round16, 2 accumulate
+struct BDecode { unsigned long long src, dst, n, scale, first, rows; int kind, block, rowBlocks; };
 __device__ __forceinline__ float bundleHalf(const unsigned char* __restrict__ p) {
   unsigned short h = (((uintptr_t)p & 1) == 0) ? __ldg(reinterpret_cast<const unsigned short*>(p))
                                                : (unsigned short)(__ldg(p) | (__ldg(p + 1) << 8));
@@ -401,22 +483,17 @@ bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__
   if (o0 >= d.n) return;
   uint32_t block32 = (uint32_t)d.block;
   int bshift = (block32 > 0 && (block32 & (block32 - 1)) == 0) ? (__ffs((int)block32) - 1) : -1;
-  unsigned long long groupBits = ((unsigned long long)d.block * d.bits / 8) * 8;
   unsigned long long g6 = (d.kind == 6 && d.rowBlocks > 0) ? (d.rows + d.rowBlocks - 1) / d.rowBlocks : 1;
-  uint32_t g6_32 = (uint32_t)g6, codeMask = (1u << d.bits) - 1u;
-  int kind = d.kind, flags = d.flags, bits = d.bits;
-  unsigned long long src = d.src, dst = d.dst, n = d.n, scaleOff = d.scale, zeroOff = d.zero, first = d.first;
+  uint32_t g6_32 = (uint32_t)g6;
+  int kind = d.kind;
+  unsigned long long src = d.src, dst = d.dst, n = d.n, scaleOff = d.scale, first = d.first;
   for (unsigned long long o = o0; o < n; o += (unsigned long long)gridDim.x * blockDim.x) {
     unsigned long long i = first + o;     // the bundle tensor's element
     float v;
     if (kind == 4) { out[dst + o] = 0.f; continue; }
     if (kind == 0) { unsigned int w; memcpy(&w, raw + src + 4 * i, 4); v = __uint_as_float(w); }
     else if (kind == 1) v = bundleHalf(raw + src + 2 * i);
-    else if (kind == 2) {
-      unsigned long long g = (bshift >= 0) ? (i >> bshift) : ((i <= 0xffffffffull) ? ((uint32_t)i / block32) : (i / block32));
-      double scale = (double)bundleHalf(raw + scaleOff + 2 * g);
-      v = (float)__dmul_rn((double)(signed char)__ldg(raw + src + i), scale);
-    } else if (kind == 6) {          // (float32 times float32, as numpy multiplies them)
+    else if (kind == 6) {          // (float32 times float32, as numpy multiplies them)
       unsigned long long row, col, rg;
       if (i <= 0xffffffffull) {
         uint32_t i32 = (uint32_t)i;
@@ -429,27 +506,11 @@ bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__
       }
       unsigned int w; memcpy(&w, raw + scaleOff + 4 * (rg * block32 + col), 4);
       v = __fmul_rn((float)(signed char)__ldg(raw + src + i), __uint_as_float(w));
-    } else if (kind == 7) {
+    } else {                         // 7: bfloat16
       unsigned int h = (unsigned int)(__ldg(raw + src + 2 * i) | (__ldg(raw + src + 2 * i + 1) << 8));
       v = __uint_as_float(h << 16);
-    } else {
-      unsigned long long g, rem;
-      if (bshift >= 0) {
-        g = i >> bshift;
-        rem = i & (unsigned long long)(block32 - 1);
-      } else if (i <= 0xffffffffull) {
-        uint32_t i32 = (uint32_t)i, g32 = i32 / block32;
-        g = g32; rem = i32 - g32 * block32;
-      } else {
-        g = i / block32; rem = i % block32;
-      }
-      unsigned long long bit = g * groupBits + rem * bits, byte = bit >> 3;
-      unsigned int code = ((__ldg(raw + src + byte) | (__ldg(raw + src + byte + 1) << 8)) >> (bit & 7)) & codeMask;
-      double scale = (double)bundleHalf(raw + scaleOff + 2 * g), zero = (double)bundleHalf(raw + zeroOff + 2 * g);
-      v = (float)__dadd_rn(__dmul_rn((double)code, scale), zero);
     }
-    if (flags & 1) v = __half2float(__float2half_rn(v));
-    out[dst + o] = (flags & 2) ? __fadd_rn(out[dst + o], v) : v;
+    out[dst + o] = v;
   }
 }
 inline float hostHalf(const unsigned char* p) { __half_raw r; r.x = (unsigned short)(p[0] | (p[1] << 8)); return __half2float(__half(r)); }
@@ -475,20 +536,27 @@ struct Segment { const float* data; size_t bytes; float* device; std::map<std::s
                  std::vector<std::vector<float>> consts;   // (a map's `c` lines, kind 8)
                };
 // A float32 array as a NumPy .npy file (format 1.0: magic, header dict padded to 64 bytes, data)
-inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
+inline FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) {
   std::string dims;
   for (size_t k = 0; k < shape.size(); ++k) dims += std::to_string(shape[k]) + (shape.size() == 1 || k + 1 < shape.size() ? "," : "");
   std::string header = "{'descr': '<f4', 'fortran_order': False, 'shape': (" + dims + "), }";
   size_t total = 10 + header.size() + 1;
   header += std::string((64 - total % 64) % 64, ' ') + "\n";
-  FILE* f = fopen(path.c_str(), "wb");
-  if (!f) { fprintf(stderr, "cannot write %s\n", path.c_str()); exit(1); }
+  FILE* f = openOut(path, "wb");
   const char magic[] = "\x93NUMPY\x01\x00";
   fwrite(magic, 1, 8, f);
   uint16_t len = (uint16_t)header.size(); fwrite(&len, 2, 1, f);
   fwrite(header.data(), 1, header.size(), f);
-  fwrite(data.data(), 4, data.size(), f);
-  fclose(f);
+  return f;
+}
+inline void closeNpy(FILE* f, const std::string& path) {
+  bool failed = ferror(f);
+  if (fclose(f) || failed) { fprintf(stderr, "cannot finish writing %s\n", path.c_str()); lfExit(1); }
+}
+inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
+  FILE* f = openNpy(path, shape);
+  fwrite(data.data(), sizeof(float), data.size(), f);
+  closeNpy(f, path);
 }
 // ---------------------------------------------------------------- af3-any-model's published blobs
 // sokrypton/af3-any-model on Hugging Face publishes each model as ONE zstd-compressed stream of haiku records
@@ -501,18 +569,106 @@ struct ZstdOut { void* dst; size_t size, pos; };
 // decompressed into `<blob>.raw/NNN` shards of at most BLOB_SHARD bytes, split at record boundaries, so the upload
 // reads it as it reads a bundle's shards: two pinned buffers of one shard each, not two of a 2.8 GB stream
 inline constexpr size_t BLOB_SHARD = 256ull << 20;
+// Separate processes (or --multi workers) may initialize the same language
+// tower concurrently. Publish one complete extraction, then reuse it.
+struct WeightCacheLock {
+  int fd;
+  explicit WeightCacheLock(const std::string& path) {
+    fd = open(path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (fd < 0 || flock(fd, LOCK_EX)) {
+      fprintf(stderr, "cannot lock weight cache %s: %s\n", path.c_str(), strerror(errno)); lfExit(1);
+    }
+  }
+  ~WeightCacheLock() { flock(fd, LOCK_UN); close(fd); }
+  WeightCacheLock(const WeightCacheLock&) = delete;
+  WeightCacheLock& operator=(const WeightCacheLock&) = delete;
+};
+
+// Keep the filename-only done marker compatible with existing native binaries.
+// New caches record byte sizes in a separate manifest.
+// Check every record boundary in either format before trusting a published cache.
+inline std::vector<std::string> weightCacheShards(const std::string& dir) {
+  std::vector<std::string> files; std::ifstream done(dir + "/done"); std::string line;
+  std::ifstream sizes(dir + "/sizes"); const bool hasSizes = bool(sizes);
+  std::map<std::string, uint64_t> sizeOf; std::string file; uint64_t size;
+  while (sizes >> file >> size) sizeOf[file] = size;
+  while (std::getline(done, line)) {
+    std::istringstream row(line); std::string name; row >> name;
+    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) return {};
+    if (hasSizes && (!sizeOf.count(name) || !sizeOf[name])) return {};
+    uint64_t expected = hasSizes ? sizeOf[name] : 0;
+    const std::string path = dir + "/" + name;
+    int fd = open(path.c_str(), O_RDONLY); struct stat st;
+    if (fd < 0) return {};
+    bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                 (!expected || (uint64_t)st.st_size == expected);
+    uint64_t at = 0, bytes = valid ? (uint64_t)st.st_size : 0;
+    while (valid && at < bytes) {
+      int32_t h[5];
+      valid = bytes - at >= sizeof h && pread(fd, h, sizeof h, at) == sizeof h;
+      if (!valid) break;
+      valid = h[0] >= 0 && h[1] >= 0 && h[2] >= 0 && h[3] >= 0 &&
+              h[0] <= 65536 && h[1] <= 65536 && h[2] <= 256 && h[3] <= 128;
+      if (!valid) break;
+      uint64_t length = 20ull + h[0] + h[1] + h[2] + 4ull * h[3] + (uint32_t)h[4];
+      valid = length <= bytes - at; at += length;
+    }
+    close(fd);
+    if (!valid || at != bytes) return {};
+    files.push_back(path);
+  }
+  return files;
+}
+inline std::string weightCacheTemporary(const std::string& dir) {
+  // (called with the cache's lock held, so nothing else is writing beside it: a damaged published cache and any
+  // <dir>.part.* left by a process that died mid-write are deleted, not kept - each can be several GB)
+  auto removeTree = [](const std::string& path) {
+    std::error_code ec; std::filesystem::remove_all(path, ec);
+    if (ec) { fprintf(stderr, "cannot remove %s: %s\n", path.c_str(), ec.message().c_str()); lfExit(1); }
+  };
+  struct stat st;
+  if (lstat(dir.c_str(), &st) == 0) {
+    fprintf(stderr, "replacing an incomplete or damaged weight cache at %s\n", dir.c_str());
+    removeTree(dir);
+  }
+  {
+    std::filesystem::path base(dir);
+    std::error_code ec;
+    const std::string stem = base.filename().string();
+    for (auto& e : std::filesystem::directory_iterator(base.parent_path().empty() ? "." : base.parent_path(), ec)) {
+      const std::string n = e.path().filename().string();
+      if (n.rfind(stem + ".part.", 0) == 0 || n.rfind(stem + ".invalid.", 0) == 0) removeTree(e.path().string());
+    }
+  }
+  std::string tmp = dir + ".part.XXXXXX";
+  if (!mkdtemp(tmp.data())) { fprintf(stderr, "cannot create cache beside %s\n", dir.c_str()); lfExit(1); }
+  chmod(tmp.c_str(), 0755);       // (mkdtemp makes it 0700: the published cache is shared, like the weights it holds)
+  return tmp;
+}
+inline void weightCacheComplete(const std::string& tmp, const std::vector<std::string>& names) {
+  std::ofstream done(tmp + "/done"), sizes(tmp + "/sizes");
+  for (auto& name : names) {
+    struct stat st;
+    if (stat((tmp + "/" + name).c_str(), &st)) { fprintf(stderr, "cannot stat cache %s\n", tmp.c_str()); lfExit(1); }
+    done << name << "\n";
+    sizes << name << " " << st.st_size << "\n";
+  }
+  done.close(); sizes.close();
+  if (!done || !sizes || weightCacheShards(tmp).size() != names.size() || names.empty()) {
+    fprintf(stderr, "incomplete weight cache %s\n", tmp.c_str()); lfExit(1);
+  }
+}
+
 inline std::vector<std::string> blobShards(const std::string& blob) {
   std::string dir = blob + ".raw";
-  auto listed = [&]() {
-    std::vector<std::string> out; std::ifstream done(dir + "/done"); std::string f;
-    while (done >> f) out.push_back(dir + "/" + f);
-    return out;
-  };
+  auto listed = [&]() { return weightCacheShards(dir); };
+  if (auto have = listed(); !have.empty()) return have;
+  WeightCacheLock cacheLock(dir + ".lock");
   if (auto have = listed(); !have.empty()) return have;
   void* lib = dlopen("libzstd.so.1", RTLD_NOW);
   if (!lib) lib = dlopen("libzstd.so", RTLD_NOW);
-  if (!lib) { fprintf(stderr, "reading %s needs libzstd (libzstd.so.1): %s\n", blob.c_str(), dlerror()); exit(1); }
-  auto sym = [&](const char* n) { void* f = dlsym(lib, n); if (!f) { fprintf(stderr, "libzstd has no %s\n", n); exit(1); } return f; };
+  if (!lib) { fprintf(stderr, "reading %s needs libzstd (libzstd.so.1): %s\n", blob.c_str(), dlerror()); lfExit(1); }
+  auto sym = [&](const char* n) { void* f = dlsym(lib, n); if (!f) { fprintf(stderr, "libzstd has no %s\n", n); lfExit(1); } return f; };
   auto create = (void* (*)())sym("ZSTD_createDStream");
   auto init = (size_t (*)(void*))sym("ZSTD_initDStream");
   auto step = (size_t (*)(void*, ZstdOut*, ZstdIn*))sym("ZSTD_decompressStream");
@@ -520,9 +676,8 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   auto errName = (const char* (*)(size_t))sym("ZSTD_getErrorName");
   auto release = (size_t (*)(void*))sym("ZSTD_freeDStream");
   FILE* in = fopen(blob.c_str(), "rb");
-  if (!in) { fprintf(stderr, "cannot read %s\n", blob.c_str()); exit(1); }
-  std::string tmp = dir + ".part." + std::to_string(getpid());
-  mkdir(tmp.c_str(), 0755);
+  if (!in) { fprintf(stderr, "cannot read %s\n", blob.c_str()); lfExit(1); }
+  std::string tmp = weightCacheTemporary(dir);
   // the decompressed stream in order; whole records cut into shards as they complete
   std::vector<char> pending; std::vector<std::string> names; FILE* out = nullptr; size_t inShard = 0;
   auto emit = [&](bool flushAll) {
@@ -536,15 +691,15 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
       std::string nm(pending.data() + at + 20 + h[0], (size_t)h[1]);
       bool scale = nm.size() > 9 && !nm.compare(nm.size() - 9, 9, "__q_scale");
       if (!out || (inShard > 0 && inShard + len > BLOB_SHARD && !scale)) {
-        if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); exit(1); }
+        if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); lfExit(1); }
         char file[16]; snprintf(file, sizeof file, "%03zu", names.size()); names.push_back(file);
         out = fopen((tmp + "/" + file).c_str(), "wb"); inShard = 0;
-        if (!out) { fprintf(stderr, "cannot write %s/%s\n", tmp.c_str(), file); exit(1); }
+        if (!out) { fprintf(stderr, "cannot write %s/%s\n", tmp.c_str(), file); lfExit(1); }
       }
       fwrite(pending.data() + at, 1, len, out); inShard += len; at += len;
     }
     pending.erase(pending.begin(), pending.begin() + at);
-    if (flushAll && !pending.empty()) { fprintf(stderr, "%s: a truncated record\n", blob.c_str()); exit(1); }
+    if (flushAll && !pending.empty()) { fprintf(stderr, "%s: a truncated record\n", blob.c_str()); lfExit(1); }
   };
   void* ds = create(); init(ds);
   std::vector<char> ib(1 << 20), ob(1 << 22);
@@ -552,7 +707,7 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   auto take = [&](ZstdIn& zi) {
     ZstdOut zo{ ob.data(), ob.size(), 0 };
     last = step(ds, &zo, &zi);
-    if (isError(last)) { fprintf(stderr, "%s: %s\n", blob.c_str(), errName(last)); exit(1); }
+    if (isError(last)) { fprintf(stderr, "%s: %s\n", blob.c_str(), errName(last)); lfExit(1); }
     pending.insert(pending.end(), ob.data(), ob.data() + zo.pos);
     if (pending.size() > (64u << 20)) emit(false);
     return zo.pos;
@@ -560,11 +715,11 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   while ((got = fread(ib.data(), 1, ib.size(), in)) > 0) { ZstdIn zi{ ib.data(), got, 0 }; while (zi.pos < zi.size) take(zi); }
   while (last != 0) { ZstdIn zi{ nullptr, 0, 0 }; if (take(zi) == 0) break; }   // (0: the frame is done)
   release(ds); fclose(in);
-  if (last != 0) { fprintf(stderr, "%s: a truncated stream\n", blob.c_str()); exit(1); }
+  if (last != 0) { fprintf(stderr, "%s: a truncated stream\n", blob.c_str()); lfExit(1); }
   emit(true);
-  if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); exit(1); }
-  { std::ofstream done(tmp + "/done"); for (auto& n : names) done << n << "\n"; }
-  if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); exit(1); }
+  if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); lfExit(1); }
+  weightCacheComplete(tmp, names);
+  if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); lfExit(1); }
   return listed();
 }
 // A blob's companion `<model>.lm.npz` (af3-any-model's ESMFold2: its language-model shim, published beside the blob):
@@ -573,13 +728,15 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
 // members (method 0), little-endian float32, C order; anything else is refused by name.
 inline std::vector<std::string> npzShards(const std::string& npz) {
   std::string dir = npz + ".raw", shard = dir + "/000";
-  { std::ifstream done(dir + "/done"); if (done) return {shard}; }
+  if (auto have = weightCacheShards(dir); !have.empty()) return have;
+  WeightCacheLock cacheLock(dir + ".lock");
+  if (auto have = weightCacheShards(dir); !have.empty()) return have;
   std::ifstream in(npz, std::ios::binary);
   std::string z((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   auto u16 = [&](size_t at) { return (uint32_t)(uint8_t)z[at] | (uint32_t)(uint8_t)z[at + 1] << 8; };
   auto u32 = [&](size_t at) { return u16(at) | u16(at + 2) << 16; };
   auto u64 = [&](size_t at) { return (uint64_t)u32(at) | (uint64_t)u32(at + 4) << 32; };
-  auto fail = [&](const std::string& why) { fprintf(stderr, "%s: %s\n", npz.c_str(), why.c_str()); exit(1); };
+  auto fail = [&](const std::string& why) { fprintf(stderr, "%s: %s\n", npz.c_str(), why.c_str()); lfExit(1); };
   size_t eocd = z.rfind(std::string("PK\x05\x06", 4));
   if (z.size() < 22 || eocd == std::string::npos) fail("not a zip");
   uint64_t entries = u16(eocd + 10), cd = u32(eocd + 16);
@@ -589,8 +746,7 @@ inline std::vector<std::string> npzShards(const std::string& npz) {
     size_t e64 = (size_t)u64(loc + 8);
     entries = u64(e64 + 32); cd = u64(e64 + 48);
   }
-  std::string tmp = dir + ".part." + std::to_string(getpid());
-  mkdir(tmp.c_str(), 0755);
+  std::string tmp = weightCacheTemporary(dir);
   FILE* out = fopen((tmp + "/000").c_str(), "wb");
   if (!out) fail("cannot write " + tmp);
   size_t at = (size_t)cd;
@@ -642,7 +798,7 @@ inline std::vector<std::string> npzShards(const std::string& npz) {
     fwrite(c.data(), 4, n, out);
   }
   if (fclose(out)) fail("cannot write " + tmp);
-  { std::ofstream done(tmp + "/done"); done << "000\n"; }
+  weightCacheComplete(tmp, {"000"});
   if (rename(tmp.c_str(), dir.c_str())) fail("cannot write " + dir);
   return {shard};
 }
@@ -655,28 +811,42 @@ inline std::string findNpz(const std::string& dir) {
   }
   return found;
 }
-// the one *.bin.zst a directory holds ("" when it is a bundle: a manifest.json)
+// the one *.bin.zst a directory holds (refused when it holds none: a LocalFold bundle - manifest.json and shards - is
+// not read)
 inline std::string findBlob(const std::string& dir) {
-  struct stat st;
-  if (!stat((dir + "/manifest.json").c_str(), &st)) return "";
   std::vector<std::string> found;
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n.size() > 8 && n.compare(n.size() - 8, 8, ".bin.zst") == 0) found.push_back(n); }
     closedir(d);
   }
-  if (found.size() != 1) { fprintf(stderr, "%s holds %s and no manifest.json\n", dir.c_str(), found.empty() ? "no *.bin.zst" : "more than one *.bin.zst"); exit(1); }
+  // 🔴 TWO BLOBS: TAKE THE ONE THE FETCHER LAST RECORDED (<dir>/.source names it), not a refusal. Two releases sharing one
+  // cache can each fetch their own form - ESMFold2.1 is <name>.int8.bin.zst from colabfold-cpp a37e069 and
+  // <name>.bin.zst before it - so the directory holds both and the older fetcher does not clear the newer's file.
+  if (found.size() > 1) {
+    std::ifstream src(dir + "/.source");
+    std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+    std::string named = url.substr(url.rfind('/') + 1);
+    for (const std::string& n : found) if (n == named) { found = {n}; break; }
+  }
+  if (found.size() != 1) {
+    struct stat st;
+    fprintf(stderr, "%s holds %s%s\n", dir.c_str(), found.empty() ? "no *.bin.zst" : "more than one *.bin.zst",
+            !stat((dir + "/manifest.json").c_str(), &st) ? " (a LocalFold bundle, which is no longer read: af3-any-model's files)" : "");
+    lfExit(1);
+  }
   char* real = realpath((dir + "/" + found[0]).c_str(), nullptr);      // (absolute: its shards' paths are)
   std::string path = real ? real : dir + "/" + found[0];
   free(real);
   return path;
 }
 // every tensor of a decompressed blob as a record of its one shard: name, BRec, shape
-inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecords(const std::vector<std::string>& shards) {
+inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecords(const std::vector<std::string>& shards, bool forWalk) {
   struct Rec { std::string dtype; std::vector<double> shape; size_t offset, bytes; int file; };
   std::map<std::string, Rec> recs;
+  int32_t convention = 0;
   for (size_t fi = 0; fi < shards.size(); ++fi) {
     FILE* f = fopen(shards[fi].c_str(), "rb");
-    if (!f) { fprintf(stderr, "cannot read %s\n", shards[fi].c_str()); exit(1); }
+    if (!f) { fprintf(stderr, "cannot read %s\n", shards[fi].c_str()); lfExit(1); }
     size_t at = 0;
     for (;;) {
       int32_t h[5];
@@ -685,16 +855,28 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
       std::vector<int32_t> shape(h[3]);
       if (fread(scope.data(), 1, h[0], f) != (size_t)h[0] || fread(name.data(), 1, h[1], f) != (size_t)h[1] ||
           fread(dtype.data(), 1, h[2], f) != (size_t)h[2] || fread(shape.data(), 4, h[3], f) != (size_t)h[3]) {
-        fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); exit(1);
+        fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); lfExit(1);
       }
       at += 20 + h[0] + h[1] + h[2] + 4 * (size_t)h[3];
       recs[scope + "/" + name] = { dtype, std::vector<double>(shape.begin(), shape.end()), at, (size_t)(uint32_t)h[4], (int)fi };
+      // (read by its dtype: af3-any-model writes one int32; anything else is refused rather than reinterpreted)
+      if (scope == "__meta__" && name == "__convention__") {
+        size_t count = 1; for (int32_t d : shape) count *= (size_t)d;
+        if (dtype != "int32" || count != 1 || (uint32_t)h[4] != 4) {
+          fprintf(stderr, "%s: __meta__/__convention__ is %s with %zu element(s) in %u bytes, not one int32\n",
+                  shards[fi].c_str(), dtype.c_str(), count, (unsigned)(uint32_t)h[4]);
+          lfExit(1);
+        }
+        if (fread(&convention, 4, 1, f) != 1) { fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); lfExit(1); }
+      }
       at += (size_t)(uint32_t)h[4];
       fseek(f, (long)at, SEEK_SET);
     }
     fclose(f);
   }
   std::vector<std::tuple<std::string, BRec, std::vector<double>>> out;
+  // (named, with no data, for a weight walk: chai-1's reads this record's presence as convention 3 or later)
+  if (forWalk && convention >= 3) out.emplace_back("__meta__/__convention__", BRec{}, std::vector<double>{1});
   for (auto& [name, r] : recs) {
     if (!name.compare(0, 9, "__meta__/")) continue;
     if (name.size() > 9 && !name.compare(name.size() - 9, 9, "__q_scale")) continue;
@@ -703,51 +885,48 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
     b.elements = n;
     if (r.dtype == "float32") b.kind = 0;
     else if (r.dtype == "float16") b.kind = 1;
-    else if (r.dtype == "uint16") b.kind = 7;
+    else if (r.dtype == "uint16" || r.dtype == "bfloat16") b.kind = 7;
     else if (r.dtype == "int8") {
       auto sc = recs.find(name + "__q_scale");
       if (sc == recs.end() || sc->second.dtype != "float32" || r.shape.empty() || sc->second.file != r.file) {
-        fprintf(stderr, "%s: int8 with no float32 __q_scale\n", name.c_str()); exit(1);
+        fprintf(stderr, "%s: int8 with no float32 __q_scale\n", name.c_str()); lfExit(1);
       }
       b.kind = 6; b.scaleOffset = sc->second.offset; b.block = (int)r.shape.back(); b.rows = n / b.block;
       const auto& ss = sc->second.shape;
       b.rowBlocks = ss.size() == 1 ? 1 : (int)ss[0];
       if (ss.back() != r.shape.back() || (ss.size() != 1 && ss.size() != 2)) {
-        fprintf(stderr, "%s: a __q_scale of an unknown layout\n", name.c_str()); exit(1);
+        fprintf(stderr, "%s: a __q_scale of an unknown layout\n", name.c_str()); lfExit(1);
       }
-    } else { fprintf(stderr, "%s: unsupported blob dtype %s\n", name.c_str(), r.dtype.c_str()); exit(1); }
+    } else { fprintf(stderr, "%s: unsupported blob dtype %s\n", name.c_str(), r.dtype.c_str()); lfExit(1); }
     out.emplace_back(name, b, r.shape);
   }
   return out;
 }
-// a resident int8 tensor on the device: codes and either a float16 scale per `block` consecutive elements (a bundle's,
-// kind 2) or - an af3-any-model blob's, kind 6 - float32 scales per channel of the last axis (`block` of them) and
-// per block of rows (`rowBlocks` of the `rows`)
-struct ResidentInt8 { const signed char* codes; const __half* scales; size_t elements; int block;
+// a resident int8 tensor on the device (a blob's, kind 6): its codes, and float32 scales per channel of the last axis
+// (`block` of them) and per block of rows (`rowBlocks` of the `rows`)
+struct ResidentInt8 { const signed char* codes; size_t elements; int block;
                       const float* scales32 = nullptr; size_t rows = 0; int rowBlocks = 0; };
 // a resident record's scales, in bytes (its codes are one a element)
-inline size_t residentScaleBytes(const BRec& b) {
-  return b.kind == 6 ? 4 * (size_t)b.rowBlocks * b.block : 2 * ((b.elements + b.block - 1) / b.block);
-}
+inline size_t residentScaleBytes(const BRec& b) { return 4 * (size_t)b.rowBlocks * b.block; }
 struct Model {
   std::map<std::string, Entry> index;
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
   void load(const std::string& dir) {
     std::ifstream idx(dir + "/model.idx");
-    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); exit(1); }
+    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); lfExit(1); }
     int seg = (int)segs.size();
     std::string line;
     while (std::getline(idx, line)) {
       std::istringstream in(line); char kind; std::string name; in >> kind >> name;
       Entry e{kind, 0, 0, 0, seg};
       if (kind == 'm') in >> e.value; else in >> e.offset >> e.length;
-      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); exit(1); }
+      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
       index[name] = e;
     }
     // neither read nor mapped yet (a 1.4 GB read into a host vector was 1.7 s of every run)
     int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); exit(1); }
+    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); lfExit(1); }
     struct stat st; fstat(fd, &st);
     size_t bytes = (size_t)st.st_size;
     Segment sg{nullptr, bytes, nullptr};
@@ -763,104 +942,53 @@ struct Model {
       if (!sg.runs.empty() && e->offset < end) {
         const Run& r = sg.runs.back();
         e->devOffset = (r.dst + (e->offset * 4 - r.src)) / 4;
-        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); exit(1); }
+        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); lfExit(1); }
         continue;
       }
       at = (at + 3) / 4 * 4;
       e->devOffset = at;
       sg.runs.push_back({e->offset * 4, at * 4, e->length * 4});
       at += e->length; end = e->offset + e->length;
-      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); exit(1); }
+      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); lfExit(1); }
     }
     sg.deviceBytes = at * 4;
     segs.push_back(sg);
   }
-  // a page bundle (its manifest.json and shards) under `prefix/`: every tensor as `prefix/<name>` with its
-  // rank and dims (`#r`, `#k`), and the manifest's trunk/languageModel numbers as `meta/<key>` - the
-  // entries ef2/export_weights.mjs wrote, from the same bytes
+  // af3-any-model's blob in `dir` (and a companion <model>.lm.npz beside it) under `prefix/`: every record as
+  // `prefix/<scope>/<name>` with its rank and dims (`#r`, `#k`).
   // With `lines` (the port's WEIGHT WALK - cpp/featurise/af3_weights.h for the AF3 lineage, af2_weights.h for
-  // AlphaFold 2 - handed the bundle's tensor names and shapes), the entries are the walk's instead: each `b` line a
-  // slice of a bundle tensor under the port's own name, each `z` zeros, `p` derived (ones, a scale folded into a
-  // projection, a strided view), `c` literal values, each `m` metadata as it is. (These lines were once files,
-  // cuda/*/maps/*.map, written offline from a float32 export; the walk works them out from the bundle itself.)
+  // AlphaFold 2 - handed the blob's tensor names and shapes), the entries are the walk's instead: each `b` line a
+  // slice of a blob tensor under the port's own name, each `z` zeros, `p` derived (ones, a scale folded into a
+  // projection, a strided view), `c` literal values (`I` integer ones), each `m` metadata as it is.
+  // residentPrefix: int8 tensors under it stay int8 on the device (residentInt8), decoded a GEMM at a time.
   using WeightLines = std::function<std::vector<std::string>(const std::map<std::string, std::vector<long long>>& shapes)>;
   void loadBundle(const std::string& dir, const std::string& prefix, const WeightLines& lines = nullptr,
-                  const std::string& delta = "", const std::string& residentPrefix = "") {
+                  const std::string& residentPrefix = "") {
     const bool map = (bool)lines;
-    if (!delta.empty() && !map) { fprintf(stderr, "a delta bundle is read through a weight walk\n"); exit(1); }
-    std::string blob = findBlob(dir);       // (af3-any-model's: a directory holding one *.bin.zst)
-    std::string text = "{\"tensors\": {}}";
-    if (blob.empty()) {
-      std::ifstream in(dir + "/manifest.json");
-      text.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    }
-    Json m = Json::parse(text);
+    std::string blob = findBlob(dir);
     int seg = (int)segs.size();
     Segment sg{nullptr, 0, nullptr}; sg.bundle = true; sg.dir = dir;
     auto addMeta = [&](const std::string& name, double v) {
       auto it = index.find(name);
       if (it != index.end()) {
-        if (it->second.kind != 'm' || it->second.value != v) { fprintf(stderr, "%s is in two bundles, differently\n", name.c_str()); exit(1); }
+        if (it->second.kind != 'm' || it->second.value != v) { fprintf(stderr, "%s is in two bundles, differently\n", name.c_str()); lfExit(1); }
         return;
       }
       Entry e{'m', 0, 0, v, seg}; index[name] = e;
     };
-    for (const char* block : {"trunk", "languageModel"})
-      if (const Json* b = m.get(block)) for (auto& [k, v] : b->obj) if (v.t == Json::NUM) addMeta("meta/" + k, v.num);
-    const Json* tensors = m.get("tensors");
-    if (!tensors) { fprintf(stderr, "%s/manifest.json has no tensors\n", dir.c_str()); exit(1); }
-    std::map<std::string, int> fileIndex;
-    std::map<std::string, BRec> byName;      // (walk mode) every bundle tensor, by its bundle name
+    std::map<std::string, BRec> byName;      // (walk mode) every blob tensor, by its record name
     std::map<std::string, std::vector<long long>> shapeOf;   // ...and its shape, for the walk
-    std::map<std::string, BRec> deltaOf;     // (a delta) the record added to an addTo tensor's base
     size_t at = 0;
-    // a manifest record as a BRec; `where` prefixes its file (a delta's shards live in another directory)
-    auto record = [&](const std::string& name, const Json& r, const std::string& where, std::vector<double>* shapeOut) {
-      BRec b{}; const Json* j;
-      std::string file = where + r.get("file")->str;
-      if (!fileIndex.count(file)) { fileIndex[file] = (int)sg.files.size(); sg.files.push_back(file); }
-      b.file = fileIndex[file];
-      b.byteOffset = (j = r.get("byteOffset")) ? (size_t)j->num : 0;
-      std::string dtype = r.get("dtype")->str;
-      size_t n = 1; std::vector<double> shape;
-      for (auto& d : r.get("shape")->arr) { n *= (size_t)d.num; shape.push_back(d.num); }
-      b.elements = n;
-      if (dtype == "float32") b.kind = 0;
-      else if (dtype == "float16") b.kind = 1;
-      else if (dtype == "int8") b.kind = 2;
-      else if (dtype.size() == 4 && dtype.compare(0, 3, "int") == 0 && dtype[3] >= '1' && dtype[3] <= '7') { b.kind = 3; b.bits = dtype[3] - '0'; }
-      else { fprintf(stderr, "%s: unsupported dtype %s\n", name.c_str(), dtype.c_str()); exit(1); }
-      if (b.kind >= 2) {
-        b.block = (int)r.get("block")->num; b.scaleOffset = (size_t)r.get("scaleOffset")->num;
-        if (b.kind == 3) {
-          if (!(j = r.get("zeroOffset"))) { fprintf(stderr, "%s: %s with no zero offset\n", name.c_str(), dtype.c_str()); exit(1); }
-          b.zeroOffset = (size_t)j->num;
-          if ((b.block * b.bits) % 8) { fprintf(stderr, "%s: %s at group %d is not whole bytes\n", name.c_str(), dtype.c_str(), b.block); exit(1); }
-        }
-      }
-      if ((b.kind == 0 && b.byteOffset % 4) || (b.kind == 1 && b.byteOffset % 2)) {
-        fprintf(stderr, "%s: unaligned in its shard\n", name.c_str()); exit(1);
-      }
-      if (shapeOut) *shapeOut = shape;
-      return b;
-    };
-    std::vector<std::tuple<std::string, BRec, std::vector<double>>> entries;
-    if (!blob.empty()) {
-      std::vector<std::string> shards = blobShards(blob);
-      if (std::string npz = findNpz(dir); !npz.empty()) for (auto& f : npzShards(npz)) shards.push_back(f);
-      for (auto& f : shards) { fileIndex[f] = (int)sg.files.size(); sg.files.push_back(f); }
-      entries = blobRecords(shards);
-    } else {
-      for (auto& [name, r] : tensors->obj) { std::vector<double> shape; BRec b = record(name, r, "", &shape); entries.emplace_back(name, b, shape); }
-    }
+    std::vector<std::string> shards = blobShards(blob);
+    if (std::string npz = findNpz(dir); !npz.empty()) for (auto& f : npzShards(npz)) shards.push_back(f);
+    for (auto& f : shards) sg.files.push_back(f);
+    std::vector<std::tuple<std::string, BRec, std::vector<double>>> entries = blobRecords(shards, map);
     for (auto& [name, b, shape] : entries) {
       size_t n = b.elements;
       if (map) { byName[name] = b; shapeOf[name] = std::vector<long long>(shape.begin(), shape.end()); continue; }
       std::string key = prefix + "/" + name;
-      if (index.count(key)) { fprintf(stderr, "%s is in two model directories\n", key.c_str()); exit(1); }
-      // (int8 under the prefix, a bundle's or a blob's; packed codes - ESM-C 600M's int3 - decode into the float32 copy
-      // its tower reads)
-      if (!residentPrefix.empty() && (b.kind == 2 || b.kind == 6) && !name.compare(0, residentPrefix.size(), residentPrefix)) {
+      if (index.count(key)) { fprintf(stderr, "%s is in two model directories\n", key.c_str()); lfExit(1); }
+      if (!residentPrefix.empty() && b.kind == 6 && !name.compare(0, residentPrefix.size(), residentPrefix)) {
         auto align = [](size_t v) { return (v + 255) / 256 * 256; };
         Segment::Res r{b, align(sg.residentBytes), 0};
         r.scales = align(r.codes + n); sg.residentBytes = r.scales + residentScaleBytes(b);
@@ -877,91 +1005,40 @@ struct Model {
       addMeta(key + "#r", (double)shape.size());
       for (size_t k = 0; k < shape.size(); ++k) addMeta(key + "#" + std::to_string(k), shape[k]);
     }
-    // 🔴 A DELTA BUNDLE, READ AS THE PAGE READS ONE (shared/bundles/delta-tensor-store.js): AlphaFold 2's
-    // models 2-5 are published as int3 differences on model 1, and its header says what each tensor is -
-    // `addTo` (the base's value ROUNDED TO FLOAT16, because that is what the delta was taken against, plus
-    // the delta's decode), `whole` (the delta's own), `absent` (gone: model_3/4/5 have no template
-    // embedder); anything unnamed is the base's. The map names the base's tensors, as for model 1.
-    std::string deltaModel;
-    if (!delta.empty()) {
-      std::ifstream din(delta + "/manifest.json");
-      if (!din) { fprintf(stderr, "no %s/manifest.json\n", delta.c_str()); exit(1); }
-      Json dm = Json::parse(std::string((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>()));
-      const Json* header = dm.get("delta");
-      const Json* dt = dm.get("tensors");
-      if (!header || !dt) { fprintf(stderr, "%s carries no delta header - it is not a delta\n", delta.c_str()); exit(1); }
-      if (const Json* mname = header->get("model")) deltaModel = mname->str;
-      std::string where = (delta[0] == '/' ? delta : std::string(realpath(delta.c_str(), nullptr))) + "/";
-      auto names = [&](const char* key) {
-        std::vector<std::string> out;
-        if (const Json* list = header->get(key)) for (auto& v : list->arr) out.push_back(v.str);
-        return out;
-      };
-      for (auto& name : names("absent")) { byName.erase(name); shapeOf.erase(name); }
-      for (auto& name : names("whole")) {
-        const Json* r = dt->get(name);
-        if (!r) { fprintf(stderr, "%s: the delta's header names %s whole and holds no such tensor\n", delta.c_str(), name.c_str()); exit(1); }
-        byName[name] = record(name, *r, where, nullptr);
-      }
-      for (auto& name : names("addTo")) {
-        const Json* r = dt->get(name);
-        auto it = byName.find(name);
-        if (!r || it == byName.end()) { fprintf(stderr, "%s: %s is addTo but missing from the delta or the base\n", delta.c_str(), name.c_str()); exit(1); }
-        BRec d = record(name, *r, where, nullptr);
-        if (d.elements != it->second.elements) { fprintf(stderr, "%s: %s is %zu in the delta, %zu in the base\n", delta.c_str(), name.c_str(), d.elements, it->second.elements); exit(1); }
-        it->second.round16 = 1;
-        d.accumulate = 1;
-        deltaOf[name] = d;
-      }
-    }
-    // an addTo tensor is two records into one place: the base rounded to f16 (`b`, already flagged), then
-    // the delta added; the second goes after the first in `pool`, and decodes after it (its shard does)
-    auto withDelta = [&](const std::string& source, BRec& b, std::vector<BRec>& pool) {
-      auto it = deltaOf.find(source);
-      if (it == deltaOf.end()) return;
-      BRec d = it->second; d.first = b.first; d.elements = b.elements; d.dst = b.dst;
-      b.addRec = (int)pool.size() + 1;     // (b is pushed first, then d)
-      pool.push_back(b); pool.push_back(d);
-    };
     if (map) {
       std::vector<std::string> walked;
       try { walked = lines(shapeOf); }
-      catch (const std::exception& e) { fprintf(stderr, "%s: %s\n", dir.c_str(), e.what()); exit(1); }
+      catch (const std::exception& e) { fprintf(stderr, "%s: %s\n", dir.c_str(), e.what()); lfExit(1); }
       std::string joined;
       for (auto& l : walked) joined += l + "\n";
       std::istringstream mf(joined);
       const std::string mapName = "the weight walk";
       std::string line; std::map<std::string, int> srcIndex;
-      bool mapDelta = false;
       while (std::getline(mf, line)) {
         std::istringstream in(line); char kind; std::string name; in >> kind >> name;
         if (kind == 'm') { double v; in >> v; addMeta(name, v); continue; }
-        if (kind == 'D') {          // this map is for a delta model: the one named, on the bundle it was made from
-          if (delta.empty() || name != deltaModel) {
-            fprintf(stderr, "%s is for %s on a delta bundle; %s\n", mapName.c_str(), name.c_str(),
-                    delta.empty() ? "no --delta was given" : ("the delta given is " + deltaModel).c_str());
-            exit(1);
-          }
-          mapDelta = true; continue;
-        }
         BRec b{};
         size_t n;
-        std::string bSource;
         if (kind == 'b') {
           std::string source; size_t first; in >> source >> first >> n;
           auto it = byName.find(source);
           if (it == byName.end() || first + n > it->second.elements) {
-            fprintf(stderr, "%s: %s does not hold [%zu, %zu) of %s (another export of the bundle?)\n", mapName.c_str(),
+            fprintf(stderr, "%s: %s does not hold [%zu, %zu) of %s (another release of the blob?)\n", mapName.c_str(),
                     dir.c_str(), first, first + n, source.c_str());
-            exit(1);
+            lfExit(1);
           }
-          b = it->second; b.first = first; b.addRec = -1;
-          bSource = source;
+          b = it->second; b.first = first;
         } else if (kind == 'z') { in >> n; b.kind = 4; b.file = -1; }
         else if (kind == 'c') {
           in >> n; std::vector<float> v(n);
           for (size_t k = 0; k < n && in; ++k) in >> v[k];
-          if (in.fail()) { fprintf(stderr, "%s: a malformed c line for %s\n", mapName.c_str(), name.c_str()); exit(1); }
+          if (in.fail()) { fprintf(stderr, "%s: a malformed c line for %s\n", mapName.c_str(), name.c_str()); lfExit(1); }
+          b.kind = 8; b.file = -1; b.byteOffset = sg.consts.size(); sg.consts.push_back(std::move(v));
+        }
+        else if (kind == 'I') {      // (int32 literals, kept as their bits: read through Idev, as an `i` view is)
+          in >> n; std::vector<float> v(n);
+          for (size_t k = 0; k < n && in; ++k) { long long x; in >> x; int32_t i = (int32_t)x; memcpy(&v[k], &i, 4); }
+          if (in.fail()) { fprintf(stderr, "%s: a malformed I line for %s\n", mapName.c_str(), name.c_str()); lfExit(1); }
           b.kind = 8; b.file = -1; b.byteOffset = sg.consts.size(); sg.consts.push_back(std::move(v));
         }
         else if (kind == 'p') {
@@ -980,52 +1057,49 @@ struct Model {
             long long slo = 0, shi = 0;
             for (int k = 0; k < g.rank; ++k) { in >> g.srcStride[q][k]; (g.srcStride[q][k] < 0 ? slo : shi) += g.srcStride[q][k] * (long long)(g.dims[k] - 1); }
             if (it == byName.end() || (long long)g.srcOff[q] + slo < 0 || (long long)g.srcOff[q] + shi >= (long long)it->second.elements) {
-              fprintf(stderr, "%s: %s does not hold that view of %s (another export of the bundle?)\n", mapName.c_str(), dir.c_str(), source.c_str());
-              exit(1);
+              fprintf(stderr, "%s: %s does not hold that view of %s (another release of the blob?)\n", mapName.c_str(), dir.c_str(), source.c_str());
+              lfExit(1);
             }
             if (!srcIndex.count(source)) {
               BRec r = it->second; sg.scratchElems = (sg.scratchElems + 3) / 4 * 4; r.dst = sg.scratchElems; sg.scratchElems += r.elements;
               srcIndex[source] = (int)sg.srcRecs.size();
-              if (deltaOf.count(source)) withDelta(source, r, sg.srcRecs);
-              else sg.srcRecs.push_back(r);
+              sg.srcRecs.push_back(r);
             }
             g.src[q] = srcIndex[source];
           }
-          if (!okLine || in.fail()) { fprintf(stderr, "%s: a malformed p line for %s\n", mapName.c_str(), name.c_str()); exit(1); }
+          if (!okLine || in.fail()) { fprintf(stderr, "%s: a malformed p line for %s\n", mapName.c_str(), name.c_str()); lfExit(1); }
           auto it = index.find(name);
           if (it != index.end()) {
             if (it->second.seg != seg || it->second.rec < 0 || sg.recs[it->second.rec].kind != 5 || it->second.length != n) {
-              fprintf(stderr, "%s: %s is a p tensor and something else\n", mapName.c_str(), name.c_str()); exit(1);
+              fprintf(stderr, "%s: %s is a p tensor and something else\n", mapName.c_str(), name.c_str()); lfExit(1);
             }
             g.rec = it->second.rec; sg.parts.push_back(g); continue;
           }
           b.kind = 5; b.file = -1; g.rec = (int)sg.recs.size(); sg.parts.push_back(g);
         }
-        else { fprintf(stderr, "%s: a line of kind %c\n", mapName.c_str(), kind); exit(1); }
-        if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); exit(1); }
+        else { fprintf(stderr, "%s: a line of kind %c\n", mapName.c_str(), kind); lfExit(1); }
+        if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
         b.elements = n;
         at = (at + 3) / 4 * 4;
         Entry e{'t', 0, n, 0, seg}; e.devOffset = at; e.rec = (int)sg.recs.size(); b.dst = at; at += n;
         index[name] = e;
-        if (!bSource.empty() && deltaOf.count(bSource)) withDelta(bSource, b, sg.recs);
-        else sg.recs.push_back(b);
+        sg.recs.push_back(b);
       }
-      if (!delta.empty() && !mapDelta) { fprintf(stderr, "%s is not a map for a delta model (no D line)\n", mapName.c_str()); exit(1); }
     }
     sg.deviceBytes = at * 4;
-    for (auto& f : sg.files) { struct stat st; if (stat(shardPath(sg, f).c_str(), &st)) { fprintf(stderr, "no %s\n", shardPath(sg, f).c_str()); exit(1); } sg.bytes += (size_t)st.st_size; }
+    for (auto& f : sg.files) { struct stat st; if (stat(shardPath(sg, f).c_str(), &st)) { fprintf(stderr, "no %s\n", shardPath(sg, f).c_str()); lfExit(1); } sg.bytes += (size_t)st.st_size; }
     segs.push_back(sg);
   }
-  // a shard's path: relative to the bundle's directory, or absolute (a delta's, in its own directory)
+  // a shard's path: absolute (a blob's shards, in its .raw directory), else relative to the segment's directory
   static std::string shardPath(const Segment& s, const std::string& f) { return f[0] == '/' ? f : s.dir + "/" + f; }
   static std::vector<unsigned char> readFile(const std::string& path) {
     int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+    if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
     struct stat sb; fstat(fd, &sb);
     std::vector<unsigned char> v((size_t)sb.st_size + 2, 0);     // (+2: a packed code's second byte past the last group)
     for (size_t got = 0; got < (size_t)sb.st_size;) {
       ssize_t r = read(fd, v.data() + got, (size_t)sb.st_size - got);
-      if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+      if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
       got += (size_t)r;
     }
     close(fd);
@@ -1091,8 +1165,7 @@ struct Model {
         if (b.file == (int)fi || (b.kind == 4 && fi == 0))
           for (size_t off = 0; off < b.elements || (off == 0 && b.elements == 0); off += BDECODE_CHUNK) {
             size_t cnt = std::min<size_t>(BDECODE_CHUNK, b.elements - off);
-            table.push_back({b.byteOffset, b.dst + off, cnt, b.scaleOffset, b.zeroOffset, b.first + off, b.rows, b.kind, b.bits, b.block,
-                             b.round16 | (b.accumulate << 1), b.rowBlocks});
+            table.push_back({b.byteOffset, b.dst + off, cnt, b.scaleOffset, b.first + off, b.rows, b.kind, b.block, b.rowBlocks});
             if (b.elements == 0) break;
           }
       if (!table.empty()) {
@@ -1105,8 +1178,7 @@ struct Model {
         if (b.file == (int)fi)
           for (size_t off = 0; off < b.elements || (off == 0 && b.elements == 0); off += BDECODE_CHUNK) {
             size_t cnt = std::min<size_t>(BDECODE_CHUNK, b.elements - off);
-            stable.push_back({b.byteOffset, b.dst + off, cnt, b.scaleOffset, b.zeroOffset, b.first + off, b.rows, b.kind,
-                              b.bits, b.block, b.round16 | (b.accumulate << 1), b.rowBlocks});
+            stable.push_back({b.byteOffset, b.dst + off, cnt, b.scaleOffset, b.first + off, b.rows, b.kind, b.block, b.rowBlocks});
             if (b.elements == 0) break;
           }
       if (!stable.empty()) {
@@ -1158,7 +1230,7 @@ struct Model {
       std::map<int, std::vector<float>> src;
       for (const GPart& g : s.parts) {
         if (g.rec != rec) continue;
-        for (int q = 0; q < g.nsrc; ++q) if (!src.count(g.src[q])) src[g.src[q]] = decodeComposite(s, s.srcRecs, g.src[q]);
+        for (int q = 0; q < g.nsrc; ++q) if (!src.count(g.src[q])) src[g.src[q]] = decodeHost(s, s.srcRecs[g.src[q]]);
         size_t total = 1; for (int k = 0; k < g.rank; ++k) total *= g.dims[k];
         for (size_t o = 0; o < total; ++o) {
           size_t r = o; long long d = (long long)g.dst, a = (long long)g.srcOff[0], c = (long long)g.srcOff[1];
@@ -1176,18 +1248,7 @@ struct Model {
       }
       return (m.hostCopies[rec] = std::move(out)).data();
     }
-    return (m.hostCopies[rec] = decodeComposite(s, s.recs, rec)).data();
-  }
-  // a record as the device decodes it: a delta's addTo is the base rounded to float16 plus the delta's
-  static std::vector<float> decodeComposite(const Segment& s, const std::vector<BRec>& pool, int i) {
-    const BRec& b = pool[i];
-    std::vector<float> out = decodeHost(s, b);
-    if (b.round16) for (float& v : out) v = __half2float(__float2half_rn(v));
-    if (b.addRec >= 0) {
-      std::vector<float> d = decodeHost(s, pool[b.addRec]);
-      for (size_t k = 0; k < out.size(); ++k) out[k] = out[k] + d[k];
-    }
-    return out;
+    return (m.hostCopies[rec] = decodeHost(s, s.recs[rec])).data();
   }
   static std::vector<float> decodeHost(const Segment& s, const BRec& b) {
     std::vector<float> out(b.elements, 0.f);
@@ -1197,11 +1258,11 @@ struct Model {
       size_t es = b.kind == 0 ? 4 : 2, nb = b.elements * es, off = b.byteOffset + b.first * es;
       std::string path = shardPath(s, s.files[b.file]);
       int fd = open(path.c_str(), O_RDONLY);
-      if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+      if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
       std::vector<unsigned char> raw(nb);
       for (size_t got = 0; got < nb;) {
         ssize_t r = pread(fd, raw.data() + got, nb - got, (off_t)(off + got));
-        if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+        if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
         got += (size_t)r;
       }
       close(fd);
@@ -1214,20 +1275,14 @@ struct Model {
       size_t i = b.first + o;
       if (b.kind == 0) memcpy(&out[o], &raw[b.byteOffset + 4 * i], 4);
       else if (b.kind == 1) out[o] = hostHalf(&raw[b.byteOffset + 2 * i]);
-      else if (b.kind == 2) out[o] = (float)((double)(signed char)raw[b.byteOffset + i] * (double)hostHalf(&raw[b.scaleOffset + 2 * (i / b.block)]));
       else if (b.kind == 6) {
         size_t row = i / b.block, col = i % b.block, g = (b.rows + b.rowBlocks - 1) / b.rowBlocks;
         float sc; memcpy(&sc, &raw[b.scaleOffset + 4 * ((row / g) * b.block + col)], 4);
         volatile float p = (float)(signed char)raw[b.byteOffset + i] * sc;
         out[o] = p;
-      } else if (b.kind == 7) {
+      } else {                       // 7: bfloat16
         unsigned int h = (unsigned int)(raw[b.byteOffset + 2 * i] | (raw[b.byteOffset + 2 * i + 1] << 8)) << 16;
         memcpy(&out[o], &h, 4);
-      } else {
-        size_t g = i / b.block, groupBytes = (size_t)b.block * b.bits / 8, bit = g * groupBytes * 8 + (i % b.block) * b.bits, byte = bit >> 3;
-        unsigned code = ((raw[b.byteOffset + byte] | (raw[b.byteOffset + byte + 1] << 8)) >> (bit & 7)) & ((1u << b.bits) - 1);
-        volatile double p = (double)code * (double)hostHalf(&raw[b.scaleOffset + 2 * g]);
-        out[o] = (float)(p + (double)hostHalf(&raw[b.zeroOffset + 2 * g]));
       }
     }
     return out;
@@ -1260,13 +1315,13 @@ struct Model {
     Segment& s = segs[seg];
     if (s.device || pending.count(seg)) return;
     if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess) {
-      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1);
+      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
     }
     // ...and its resident codes HERE, on this thread, not in the upload's: a warm-up running meanwhile must neither see
     // them as parked (it would unpark them - a second allocation racing the upload's) nor measure free memory without
     // them (shortPair's room is measured once, and was 6.4 GB too high under ESM-C 6B's tower)
     if (s.residentBytes && !s.resident && devMalloc(&s.resident, s.residentBytes) != cudaSuccess) {
-      fprintf(stderr, "cannot put a model.bin's resident weights (%zu bytes) on the device\n", s.residentBytes); exit(1);
+      fprintf(stderr, "cannot put a model.bin's resident weights (%zu bytes) on the device\n", s.residentBytes); lfExit(1);
     }
     // (on this thread's device: a new thread's current device is device 0, so on a rank of several GPUs the decode
     // kernels ran on GPU 0 against another GPU's buffers - an illegal access on 4 and 8 real A100s, hidden on 2, where
@@ -1274,7 +1329,7 @@ struct Model {
     int device = 0; CK(cudaGetDevice(&device));
     pending[seg] = std::thread([&s, device] {
       CK(cudaSetDevice(device));
-      if (!copyUp(s)) { fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1); }
+      if (!copyUp(s)) { fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1); }
     });
   }
   void waitUploads() { for (auto& [seg, th] : pending) th.join(); pending.clear(); }
@@ -1283,7 +1338,7 @@ struct Model {
   static constexpr size_t DROPPED = ~(size_t)0;
   size_t compact(int seg, const std::function<bool(const std::string&)>& drop) {
     Segment& s = segs[seg];
-    if (!s.device) { fprintf(stderr, "compact: the file is not on the device\n"); exit(1); }
+    if (!s.device) { fprintf(stderr, "compact: the file is not on the device\n"); lfExit(1); }
     std::vector<std::pair<Entry*, std::string>> keep;
     for (auto& [name, e] : index) if (e.seg == seg && e.kind == 't' && e.devOffset != DROPPED) keep.push_back({&e, name});
     std::sort(keep.begin(), keep.end(), [](auto& a, auto& b) { return a.first->devOffset < b.first->devOffset; });
@@ -1308,7 +1363,7 @@ struct Model {
   static const float* mapped(Segment& s) {
     if (!s.data) {
       void* p = mmap(nullptr, std::max<size_t>(s.bytes, 1), PROT_READ, MAP_PRIVATE, s.fd, 0);
-      if (p == MAP_FAILED) { fprintf(stderr, "cannot map a model.bin (%zu bytes)\n", s.bytes); exit(1); }
+      if (p == MAP_FAILED) { fprintf(stderr, "cannot map a model.bin (%zu bytes)\n", s.bytes); lfExit(1); }
       s.data = (const float*)p;
     }
     return s.data;
@@ -1369,11 +1424,11 @@ struct Model {
     Segment& s = segs[e.seg];
     if (!s.device) {
       if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
-        fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1);
+        fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
       }
     }
-    if (e.devOffset == DROPPED) { fprintf(stderr, "%s: its f32 device copy was dropped (read its f16 mirror)\n", k.c_str()); exit(1); }
-    if (e.kind == 'q') { fprintf(stderr, "%s is resident int8: read it with residentInt8\n", k.c_str()); exit(1); }
+    if (e.devOffset == DROPPED) { fprintf(stderr, "%s: its f32 device copy was dropped (read its f16 mirror)\n", k.c_str()); lfExit(1); }
+    if (e.kind == 'q') { fprintf(stderr, "%s is resident int8: read it with residentInt8\n", k.c_str()); lfExit(1); }
     return s.device + e.devOffset;
   }
   // The resident codes off the device and back: a fold short of room parks a tower it has finished with (ESM-C 6B's
@@ -1399,7 +1454,7 @@ struct Model {
         auto readAt = [&](unsigned char* to, size_t n, size_t at) {
           for (size_t got = 0; got < n;) {
             ssize_t k = pread(fd, to + got, n - got, (off_t)(at + got));
-            if (k <= 0) { fprintf(stderr, "cannot read %s\n", s.files[file].c_str()); exit(1); }
+            if (k <= 0) { fprintf(stderr, "cannot read %s\n", s.files[file].c_str()); lfExit(1); }
             got += (size_t)k;
           }
         };
@@ -1414,21 +1469,19 @@ struct Model {
   bool isResident(const std::string& k) const { auto it = index.find(k); return it != index.end() && it->second.kind == 'q'; }
   ResidentInt8 residentInt8(const std::string& k) {
     const Entry& e = at(k);
-    if (e.kind != 'q') { fprintf(stderr, "%s is not resident int8\n", k.c_str()); exit(1); }
+    if (e.kind != 'q') { fprintf(stderr, "%s is not resident int8\n", k.c_str()); lfExit(1); }
     Segment& s = segs[e.seg];
     if (!s.device && (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s))) {
-      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1);
+      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
     }
     const auto& r = s.residentRecs[e.rec];
-    if (r.b.kind == 6)
-      return { (const signed char*)(s.resident + r.codes), nullptr, r.b.elements, r.b.block,
-               (const float*)(s.resident + r.scales), r.b.rows, r.b.rowBlocks };
-    return { (const signed char*)(s.resident + r.codes), (const __half*)(s.resident + r.scales), r.b.elements, r.b.block };
+    return { (const signed char*)(s.resident + r.codes), r.b.elements, r.b.block,
+             (const float*)(s.resident + r.scales), r.b.rows, r.b.rowBlocks };
   }
   bool has(const std::string& k) const { return index.count(k) > 0; }
   const Entry& at(const std::string& k) const {
     auto it = index.find(k);
-    if (it == index.end()) { fprintf(stderr, "model has no %s\n", k.c_str()); exit(1); }
+    if (it == index.end()) { fprintf(stderr, "model has no %s\n", k.c_str()); lfExit(1); }
     return it->second;
   }
   double meta(const std::string& k) const { return at(k).value; }
@@ -1452,17 +1505,17 @@ inline LF_TLS Model M;
 inline void scratchReportOOM(const char* what, size_t bytes);
 template <class T> T* dallocT(size_t n) {
   T* p;
-  if (devMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) != cudaSuccess) { scratchReportOOM("a direct allocation", n * sizeof(T)); exit(1); }
+  if (devMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) != cudaSuccess) { scratchReportOOM("a direct allocation", n * sizeof(T)); lfExit(1); }
   return p;
 }
 inline float* dalloc(size_t n) { return dallocT<float>(n); }
 template <class T> T* poolAllocT(size_t n) {
   ++MEM_GEN;
   T* p; size_t bytes = std::max<size_t>(n, 1) * sizeof(T);
-  cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, scratchPool(), STREAM);
-  if (e != cudaSuccess) { cudaGetLastError(); trimPool(); e = cudaMallocFromPoolAsync(&p, bytes, scratchPool(), STREAM); }
+  cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
+  if (e != cudaSuccess) { cudaGetLastError(); trimPool(); e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM); }
   if (e != cudaSuccess) { cudaGetLastError(); e = devMalloc(&p, bytes); }     // (a pool's refusal is not the card's: scratchNamed)
-  if (e != cudaSuccess) { scratchReportOOM("a pool allocation", bytes); exit(1); }
+  if (e != cudaSuccess) { scratchReportOOM("a pool allocation", bytes); lfExit(1); }
   return p;
 }
 inline float* poolAlloc(size_t n) { return poolAllocT<float>(n); }
@@ -1479,6 +1532,7 @@ inline void releaseScratch() {
   ++SCRATCH_RELEASES; ++MEM_GEN;
   CK(lfDeviceSynchronize());
   for (auto& [name, slot] : SCRATCH) { if (slot.first) scratchFree(slot.first); slot = {nullptr, 0}; }
+  pages::keepCardFree();
 }
 // Each phase gets the card to itself: a stage's own scratch is given back when the stage is done, at every size. (It
 // was only where the pair was over 128 MB - 512 tokens at 128 channels - so a 512-token fold held its trunk's scratch
@@ -1499,6 +1553,14 @@ inline LF_TLS double SHORT_PAIR_TIMES = 0;
 // rank that alone takes the short-of-room paths (the trunk not captured, its exchange buffers given back - collective)
 // leaves the others waiting at a meeting it never comes to
 inline LF_TLS size_t SHORT_PAIR_ROOM = 0;
+// ...and what the fold will make of its weights once it runs (the caches modules build on first use - af3's trunk.cuh,
+// familyCacheBytes): not yet held when the room is measured, so taken off it here and kept back by the fit check
+inline LF_TLS size_t FOLD_CACHE_BYTES = 0;
+// ...and on the short-of-room paths, room kept beside an optional whole form for what the block must still allocate:
+// its blocked triangle's b, a bf16 pair (set with SCRATCH_DIRECT, af3.cu). Granted against the spare alone, chai-1 at
+// 1,408 tokens under a T4's 15 GB took its pair transition whole (1.48 GB) and the triangle's b then found 1.33 GB free
+// for its 1.02 with the transition's still held - it ran out at 87% of the fit check's line (2026-12-01)
+inline LF_TLS size_t LEVER_FLOOR = 0;
 // ...and the share of the pair a rank holds (af3.cu: the GPU count while the pair is sharded, 1 otherwise): a rank's
 // working set is its share's, so asked of the whole pair a 2,964-token fold on 4 x 48 GB took every short-of-room path
 // (the triangle in rounds, the stacks' buffers given back each pass, no graph): 43.0 against 40.5 s
@@ -1506,7 +1568,7 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20);
+  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
   return f > keep ? f - keep : 0;
 }
 // (the memory levers' record: see lever, below)
@@ -1518,9 +1580,13 @@ struct LeverAsk {
 inline LF_TLS std::map<std::string, LeverAsk> LEVERS;
 inline LF_TLS const char* MEM_PHASE = "setup";
 // the ordinary paths, or every short-of-room one (every site asks the one rule, so the sites that must agree do)
+// (the room it measured, a fold's own: measured at the fold's first ask and forgotten at its start, never the process's -
+// held for a process, a resident server's first job set the paths of every job after it: Mol-1's 9oeg after 9yrb
+// measured 58.4 GB where 9oeg cold measures 73.3, took every short-of-room path, and folded pTM 0.5025 against 0.4711)
+inline LF_TLS size_t SHORT_PAIR_OWN = 0;
 inline bool shortPair(size_t pairs, int C) {
   if (SHORT_PAIR_TIMES > 0) {
-    static LF_TLS size_t own = 0;
+    size_t& own = SHORT_PAIR_OWN;
     if (!SHORT_PAIR_ROOM && !own) {
       own = shortPairRoomHere();
       if (proc().mem) fprintf(stderr, "  memory room for the ordinary paths %.2f GB (a pair up to %.2f GB)\n",
@@ -1529,9 +1595,15 @@ inline bool shortPair(size_t pairs, int C) {
     const size_t room = SHORT_PAIR_ROOM ? SHORT_PAIR_ROOM : own;
     return (double)pairs / SHORT_PAIR_SHARE * C * 4 * SHORT_PAIR_TIMES > (double)room;
   }
-  static const size_t card = [] { size_t f, t; CK(cudaMemGetInfo(&f, &t)); return t; }();
+  static const size_t card = [] { size_t f, t; deviceMemInfo(&f, &t); return t; }();   // (a --memory budget's card)
   return pairs * C * 4 > card / 64;
 }
+// ...raised for a stage on a larger pair than the trunk's (OpenDDE's structural tokens), and put back after it
+struct FloorFor {
+  size_t was;
+  FloorFor(size_t pairs, int C) : was(LEVER_FLOOR) { if (shortPair(pairs, C)) LEVER_FLOOR = std::max(LEVER_FLOOR, pairs * (size_t)C * 2); }
+  ~FloorFor() { LEVER_FLOOR = was; }
+};
 // the scratch buffers named, given back (the next use allocates afresh): a name ending in '.' is a
 // prefix ("tmpl."), any other is exact ("tri.a", which must not take "tri.abf" with it)
 // (a buffer aliased to a shared slot - SHARED_SLOT, below - is held as "slot.<k>", and naming it frees its slot; but a
@@ -1567,6 +1639,7 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
     if (!synced) { CK(lfDeviceSynchronize()); synced = true; ++SCRATCH_RELEASES; ++MEM_GEN; }
     scratchFree(slot.first); slot = {nullptr, 0};
   }
+  if (synced) pages::keepCardFree();
 }
 // Whether `bytes` more would fit on the card now with an eighth of it to spare - for the memory levers that
 // cost time (blocked contractions, recomputed biases), which only a short card should pay. Scratch held
@@ -1600,7 +1673,10 @@ inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) 
   static LF_TLS size_t f = 0, t = 0;
   static LF_TLS uint64_t gen = 0;
   if (gen != MEM_GEN) { deviceMemInfo(&f, &t); gen = MEM_GEN; }
-  return ROOM_ANSWERED[asked] = f > bytes + spareKept(t, 8);
+  const bool yes = f > bytes + spareKept(t, 8) + LEVER_FLOOR;
+  if (proc().mem && !ROOM_ANSWERED.count(asked))
+    fprintf(stderr, "  memory room %s %.3f GB: %s (%.2f GB free)\n", asked.second.c_str(), bytes / 1e9, yes ? "yes" : "no", f / 1e9);
+  return ROOM_ANSWERED[asked] = yes;
 }
 // ---------------------------------------------------------------- the fold's memory levers
 // Every memory-for-speed choice a fold makes, by name: a whole form or its chunks (lever: roomFor's answer), a block or
@@ -1632,6 +1708,7 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<const ch
   LeverAsk& l = LEVERS[name];
   if (l.decided && (!l.taken || bytes <= l.reserved)) yes = l.taken;
   else yes = roomFor(bytes + othersReserved(name), held);
+  if (proc().mem && !l.decided) fprintf(stderr, "  memory lever %s %.3f GB: %s\n", name, bytes / 1e9, yes ? "whole" : "chunks");
   if (!l.decided || yes) {
     l.decided = true; l.taken = yes;
     if (yes) { l.reserved = std::max(l.reserved, bytes); for (const char* h : held) l.held.push_back(h); }
@@ -1642,9 +1719,11 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<const ch
 // how many rows of `perRow` bytes (up to `most`) what is free allows, `keep` of the card left spare
 inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep) {
   size_t f, t; deviceMemInfo(&f, &t);
-  const size_t taken = keep + othersReserved(name);
+  const size_t taken = keep + othersReserved(name) + LEVER_FLOOR;     // (a chunk sized to the room leaves the block's b room: LEVER_FLOOR)
   const size_t spare = f > taken ? f - taken : 0;
-  return std::min(spare / std::max<size_t>(perRow, 1), most);
+  const size_t rows = std::min(spare / std::max<size_t>(perRow, 1), most);
+  if (proc().mem) fprintf(stderr, "  memory rows %s: %zu of %zu\n", name, rows, most);
+  return rows;
 }
 inline size_t cardBytes() { size_t f, t; deviceMemInfo(&f, &t); return t; }
 // what holds the device when an allocation is refused: the largest scratch buffers, and the free memory
@@ -1667,13 +1746,16 @@ inline LF_TLS float* PARK_HOST = nullptr; inline LF_TLS size_t PARK_HAVE = 0;
 // the trunk's pair kept in bf16 past the trunk (af3.cu, a card short of room): wherever it is - on the device or
 // parked - its readers take bf16 rows, so the f32 pair (51 GB at 10,000 tokens) never exists
 inline LF_TLS bool TRUNK_PAIR16 = false;
+// ...and the pair handed to the diffusion's preparation (prepareDiffusion's pair16): the trunk's under TRUNK_PAIR16, or
+// OpenDDE's structural pair, held in bf16 on the fast path (structural.cuh) - read by the conditioning a chunk at a time
+inline LF_TLS bool DIFF_PAIR16 = false;
 inline bool parkWorthIt(const char* name, size_t bytes) { return !lever(name, bytes); }   // (kept on the card: the lever's yes)
 inline void parkToHost(float*& dev, size_t bytes) {
   if (PARK_HAVE < bytes) {
     if (PARK_HOST) CK(lfFreeHost(PARK_HOST));
     if (lfMallocHost(&PARK_HOST, bytes) != cudaSuccess) {
       fprintf(stderr, "cannot pin %.2f GB of host memory to park the pair: this input needs more host RAM\n", bytes / 1e9);
-      exit(1);
+      lfExit(1);
     }
     PARK_HAVE = bytes;
   }
@@ -1696,14 +1778,40 @@ inline int ccOf() {
   return cc;
 }
 inline int ccMajor() { return ccOf() / 10; }
-// FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on; an A100 has none). --no-fp8 keeps the 16-bit
+static __global__ void fp8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
+// FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit
 // forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
 // in every port asks this (af2's emulated one asks proc().noFp8 too)
 inline bool fp8Tensor() {
   static const bool on = [] {
-    if (proc().noFp8) return false;
-    return ccOf() >= 89;
+    if (proc().noFp8 || __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204) return false;     // (no FP8 mma before CUDA 12.4)
+    // (not an older architecture's code run on this card - an A100's build on an L4 - where the FP8 kernels are empty)
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK));
+    if (a.ptxVersion < 89) return false;
+    // 🔴 NOT ON HOPPER (9.0): its FP8 throughput is wgmma's, and these forms are mma.sync (written for Ada and
+    // Blackwell, 8.9 and 10/12). On a GH200 every port was slower with them (2026-12-01, a random 1,024-residue
+    // chain, two rounds each, --no-fp8 the other arm): AF3-lineage OpenBind-0 5.95 -> 5.27 s a fold (flash8 1,024 ms
+    // against flashGrid2R's 714, the e4m3 pair transition and triangle input 117 ms more, the e4m3 contraction's 43 ms
+    // gain not enough), AF2 3.39 -> 2.77 s, ESMFold2's trunk 1.44 -> 1.41 s
+    return ccOf() >= 89 && ccOf() != 90;
   }();
+  return on;
+}
+// A Hopper card running code built for sm_90a. Any other build also starts on one, but its wgmma kernels are empty or trap.
+// (The probe's launch bound tells the host which build it is, without a launch)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+static __global__ void __launch_bounds__(32) hopperProbeK() {}
+#else
+static __global__ void hopperProbeK() {}
+#endif
+inline bool hopperKernels() {
+  if (ccOf() != 90) return false;
+  cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
+  return a.maxThreadsPerBlock == 32;
+}
+// bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
+inline bool bf16Kernels() {
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
   return on;
 }
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
@@ -1762,7 +1870,7 @@ template <class T> T* scratchNamed(const std::string& name, size_t n, bool fatal
         for (auto& [buf, k] : SHARED_SLOT) if (big[i].second == "slot." + std::to_string(k)) who += (who.empty() ? "  (" : " ") + buf;
         fprintf(stderr, "  %8.2f GB  %s%s\n", big[i].first / 1e9, big[i].second.c_str(), who.empty() ? "" : (who + ")").c_str());
       }
-      exit(1);
+      lfExit(1);
     }
     have = n * sizeof(T);
     ++MEM_GEN;
@@ -1937,6 +2045,8 @@ inline void serveJobs(const std::string& dir, const char* name,
     if (input == "quit") { printf("%s: stopped\n", name); return; }
     fflush(stdout); fflush(stderr);
     int code;
+    lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
+    SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       lfio::log = fopen((base + ".log").c_str(), "w");
       code = fold(input, flags);
@@ -1945,10 +2055,13 @@ inline void serveJobs(const std::string& dir, const char* name,
     } else {
       int saved = dup(1), savedErr = dup(2), log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
       dup2(log, 1); dup2(log, 2); close(log);
+      lfdone::log = base + ".log"; lfdone::console = savedErr;
       code = fold(input, flags);
+      lfdone::console = -1;
       fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       CK(lfDeviceSynchronize());
     }
+    lfdone::path.clear();
     FILE* df = fopen((base + ".done.tmp").c_str(), "w"); fprintf(df, "%d\n", code); fclose(df);
     rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
   }
@@ -2236,7 +2349,7 @@ inline void buildConcat(const std::string& key) {
         spec.src[i] = nullptr;
       } else {
         if (lenW(p.name) != (size_t)C * p.width) {
-          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
         }
         spec.src[i] = W(p.name);
       }
@@ -2261,7 +2374,7 @@ inline void buildConcat(const std::string& key) {
       CK(cudaMemset2DAsync(d + off, total * 4, 0, p.width * 4, C, STREAM));
     } else {
       if (lenW(p.name) != (size_t)C * p.width) {
-        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
       }
       const float* wp = W(p.name);
       if (p.transposed) transposeIntoK<<<blocks((size_t)C * p.width), 256, 0, STREAM>>>(wp, d + off, C, p.width, total);
@@ -2299,7 +2412,7 @@ inline half* buildConcatHalf(const std::string& key) {
         spec.src[i] = nullptr;
       } else {
         if (lenW(p.name) != (size_t)C * p.width) {
-          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
         }
         spec.src[i] = Wh(p.name);
       }
@@ -2333,7 +2446,7 @@ inline half* buildConcatHalf(const std::string& key) {
       CK(cudaMemset2DAsync(d + off, total * 2, 0, p.width * 2, C, STREAM));
     } else {
       if (lenW(p.name) != (size_t)C * p.width) {
-        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
       }
       const half* wp = Wh(p.name);
       if (p.transposed) transposeIntoHK<<<blocks((size_t)C * p.width), 256, 0, STREAM>>>(wp, d + off, C, p.width, total);
@@ -2415,7 +2528,7 @@ inline const half* segmentHalf(const std::string& k) {
     for (size_t i = 0; i < names.size(); ++i) WH_AT[names[i]] = (half*)mirror + nameTo[i];
   }
   auto it = WH_AT.find(k);
-  if (it == WH_AT.end()) { fprintf(stderr, "%s is not a float tensor of its file\n", k.c_str()); exit(1); }
+  if (it == WH_AT.end()) { fprintf(stderr, "%s is not a float tensor of its file\n", k.c_str()); lfExit(1); }
   return it->second;
 }
 inline void warmSegmentHalf(int seg) {
@@ -2585,7 +2698,7 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   else if constexpr (std::is_same_v<T, __nv_bfloat16>) Wp = Wbf(w);
   else Wp = Wh(w);
   if (lenW(w) != (size_t)in * out) {
-    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); exit(1);
+    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
@@ -2602,7 +2715,7 @@ void linearStrided(const T* X, size_t ldx, size_t sx, TY* Y, size_t ldy, size_t 
   static_assert(!std::is_same_v<T, float>, "the f16 path's");
   const float one = 1.f;
   if (lenW(w) != (size_t)in * out) {
-    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); exit(1);
+    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, Wh(w), cudaType<T>(), out, 0,
                                 X, cudaType<T>(), (long long)ldx, (long long)sx, &beta, Y, cudaType<TY>(), (long long)ldy,
@@ -2778,7 +2891,7 @@ inline std::vector<float> download(const float* d, size_t n) {
 }
 // Compare a device tensor against an exported oracle tensor, if that oracle exists.
 inline void check(const char* label, const float* d, size_t n, const std::string& oracle) {
-  if (!M.has(oracle)) { printf("  %-24s (no oracle %s)\n", label, oracle.c_str()); return; }
+  if (!M.has(oracle)) return;                     // a plain fold carries no oracle: nothing to say
   if (M.len(oracle) != n) {
     printf("  %-24s LENGTH %zu against the oracle's %zu\n", label, n, M.len(oracle)); return;
   }
@@ -2793,7 +2906,7 @@ inline void stage(const char* name) {
   // every stage boundary, which costs no synchronisation (IntelliFold-2's centre norm was silently
   // skipped this way)
   cudaError_t launch = cudaGetLastError();
-  if (launch != cudaSuccess) { fprintf(stderr, "CUDA %s before stage %s\n", cudaGetErrorString(launch), name ? name : "(start)"); exit(1); }
+  if (launch != cudaSuccess) { fprintf(stderr, "CUDA %s before stage %s\n", cudaGetErrorString(launch), name ? name : "(start)"); lfExit(1); }
   if (!STAGES) return;
   CK(cudaStreamSynchronize(STREAM));
   auto now = std::chrono::steady_clock::now();

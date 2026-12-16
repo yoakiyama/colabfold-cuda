@@ -1,6 +1,7 @@
 // ESMFold2's EDM sampler (biohub's DiffusionStructureHead.sample, cpu/esmfold2/sampler.js):
 //   schedule: sigma_data (sMax^(1/p) + k/(n-1) (sMin^(1/p) - sMax^(1/p)))^p, k < n, then 0; the levels
-//             above max_sigma dropped and max_sigma prepended (15 scheduled -> 11 steps at 256)
+//             above max_sigma dropped and max_sigma prepended (the released checkpoint, rho 7: 200 scheduled -> 134
+//             steps run, 14 -> 10)
 //   x = schedule[0] N(0, 1)
 //   each step (sigma -> sigma'): centre, rotate at random, translate by N(0, 1);
 //     t = sigma (1 + gamma), gamma = gamma0 where the NEXT level exceeds gammaMin;
@@ -15,8 +16,10 @@
 // geometric, exponential, churn: the discretisation options af3/src/sampler.cuh's DiffusionOptions has (after
 // Blitz) - the levels evenly spaced in log sigma (the zero and max_sigma's cap kept), the step
 // x = r^S x_noisy + (1 - r^S) d with r = sigma' / t in place of Euler's, and the noise injection off. The defaults
-// are biohub's own sampler
-struct SamplerSettings { int steps = 15; double sMax = 160, sMin = 4e-4, p = 8, maxSigma = 256, gamma0 = 0.605,
+// are biohub's own sampler. 200 scheduled steps is what biohub's own fold() runs (esm 3.5.0's
+// ESMFold2Processor.fold: num_sampling_steps=200, the 256 cap kept - 134 run); the checkpoint's
+// inference_num_steps (14, 10 run) is only model.forward's default when called bare
+struct SamplerSettings { int steps = 200; double sMax = 160, sMin = 4e-4, p = 8, maxSigma = 256, gamma0 = 0.605,
                          gammaMin = 1.107, noiseScale = 0.901, stepScale = 1.638;
                          bool geometric = false, exponential = false, churn = true; };
 // a discretisation flag read into s (--schedule=karras|geometric, --update=euler|exponential, --no-churn): 1 taken, 0
@@ -99,7 +102,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     setLevel(d, (float)t);
     // the first step runs as it is (every scratch buffer and cuBLAS plan made), the second is captured
     // and every later one replays it: ~350 launches a step become one (one GPU: on several a fence cannot be in a graph)
-    if (i == 0 || mg::WORLD > 1) denoiseAtLevel(d, dx, dd);
+    if (i == 0 || EF2_SPLIT) denoiseAtLevel(d, dx, dd);
     else {
       if (!graph) {
         cudaGraph_t g;
@@ -134,9 +137,9 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
                      const std::vector<float>* bfactor = nullptr) {
   std::ifstream in(templatePath);
-  if (!in) { fprintf(stderr, "no %s (cpp/featurise/ef2-featurise writes it)\n", templatePath.c_str()); exit(1); }
-  FILE* f = fopen(out.c_str(), "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); exit(1); }
+  if (!in) { fprintf(stderr, "no %s (cpp/featurise/ef2-featurise writes it)\n", templatePath.c_str()); lfExit(1); }
+  FILE* f = openOut(out, "w");
+  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); lfExit(1); }
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
@@ -149,4 +152,39 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
     fprintf(f, "%s\n", line.c_str());
   }
   fclose(f);
+}
+
+
+#include "../../cpp/structure.h"
+
+// Use full chain and component identities for mmCIF; PDB keeps its legacy layout.
+inline void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
+                           const std::vector<float>& bfactor, int tokens) {
+  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
+  std::ifstream in(dir + "/pdb.template");
+  if (!in) throw std::runtime_error("Missing " + dir + "/pdb.template");
+  std::vector<float> slots;
+  auto atoms = pdbAtoms(in, &slots);
+  std::vector<int> a2t(x.size() / 3), asym(tokens), molecule(tokens);
+  CK(cudaMemcpy(a2t.data(), Idev("atom_to_token"), a2t.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(asym.data(), Idev("asym_id"), tokens * sizeof(int), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(molecule.data(), Idev("mol_type"), tokens * sizeof(int), cudaMemcpyDeviceToHost));
+  std::ifstream cf(dir + "/components.txt");
+  std::map<int, std::string> components;
+  for (int from, count; cf >> from >> count;) {
+    std::string code; cf >> code;
+    for (int k = 0; k < count; ++k) components[from + k] = code;
+  }
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    auto& a = atoms[i];
+    a.slot = (size_t)std::lround(slots[i * 3]) * 1000 + (size_t)std::lround(slots[i * 3 + 1]);
+    int token = a2t.at(a.slot);
+    a.chain = chainLabel(asym.at(token) + 1);
+    // pdb.template already carries authored residue IDs. Positional features
+    // may use a separate topology-derived map and must not rename output atoms.
+    a.molecule = molecule.at(token) + 1;
+    if (components.count(token)) a.comp = components.at(token);
+  }
+  try { writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template")); }   // (a file it cannot write: named, and the job ends - #6)
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
 }

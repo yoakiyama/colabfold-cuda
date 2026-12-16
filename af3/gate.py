@@ -25,6 +25,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 FIX = os.path.join(REPO, "fixtures")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
+# (this card's own baseline, else the A100's: gate_baseline.py cuda_baseline)
+sys.path.insert(0, os.path.dirname(HERE))
+import gate_baseline  # noqa: E402
+BASELINE = gate_baseline.cuda_baseline(HERE, write="--write" in sys.argv)
 def tmp_dir(default):
     """--tmp=<dir>: where the gate's folds write their files (default: a fixed directory under /tmp)."""
     named = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--tmp=")]
@@ -37,7 +41,7 @@ TMP = tmp_dir("/tmp/af3-gate")
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move this much (A), pLDDT this much (points) before the gate fails: an f16 path
 # reorders sums, so a kernel change that is right still moves the last digits
-TOL_RMSD, TOL_PLDDT = 0.05, 0.5
+TOL_RMSD, TOL_PLDDT, TOL_PTM = 0.05, 0.5, 0.01
 
 
 def chain_sequence(pdb, chain):
@@ -59,7 +63,7 @@ def cases():
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
-    for model in ["af3", "protenix2", "boltz2", "intellifold2", "rosettafold3", "openbind0", "opendde", "mol1"]:
+    for model in ["af3", "protenix2", "boltz2", "intellifold2", "rosettafold3", "openbind0", "opendde", "opendde_v2", "mol1"]:
         out.append((f"{model}-6mrr", model, [f"--sequence={SEQ_6MRR}"], [],
                     [os.path.join(FIX, "6mrr-crystal.pdb")]))
     # the paths a plain protein never reaches: a ligand and an atomised modified residue, and a DNA
@@ -90,6 +94,13 @@ def cases():
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43
     out.append(("boltz2-5caj-template", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    # Helico: from the sequence alone, and a NATURAL protein with a contact list (fixtures/5caj-a.contacts, the crystal's
+    # CB pairs within 8 A, dev/tools/helico_contacts_from_pdb.py) - where the contact table is the whole fold (pLDDT 27
+    # without it, 91 with), so a build that dropped the table, or read it wrong, cannot pass. A designed protein could:
+    # Helico folds those from the sequence alone
+    out.append(("helico-6mrr", "helico", [f"--sequence={SEQ_6MRR}"], [], [os.path.join(FIX, "6mrr-crystal.pdb")]))
+    out.append(("helico-5caj-contacts", "helico", [f"--sequence={seq}", f"--contacts={os.path.join(FIX, '5caj-a.contacts')}"],
+                [], [crystal_5caj, "A"]))
     if os.path.exists(crystal_1brs):
         a, d = chain_sequence(crystal_1brs, "A"), chain_sequence(crystal_1brs, "D")
         out.append(("af3-1brs-template", "af3",
@@ -106,9 +117,12 @@ def run(name, model, inputs, fold, ref, codes=None):
     cmd = [os.path.join(REPO, "cf-af3"), f"--out={pdb}", f"--model={model}", *inputs, *fold]
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
-    m = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text)
+    # Use the final summary, which follows any per-seed and per-sample lines.
+    m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM (\S+)", text, re.M)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
+    if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
+        return {"error": f"invalid pTM {m.group(2)}"}
     r = None
     if ref:
         s = subprocess.run([sys.executable, os.path.join(HERE, "score.py"), pdb, *ref], capture_output=True, text=True)
@@ -163,7 +177,7 @@ def served_seeds():
 
 
 def served_arm():
-    """The cases again on one resident server a model, as python/localfold/worker.py runs it (--fold --fast), each
+    """The cases again on one resident server a model, as python/localfold/worker.py runs it (--fold), each
     held to its own cold fold above (served.py) - a model's server folds everything of that model in the gate's
     order, then its first case again."""
     sys.path.insert(0, os.path.dirname(HERE))
@@ -174,8 +188,8 @@ def served_arm():
     problems = []
     for model, group in by_model.items():
         dirs = weights(model)
-        server = [os.path.join(REPO, "cf-af3"), "-", f"--bundle={dirs[0]}", f"--family={model}",
-                  *([f"--esm-bundle={dirs[1]}"] if len(dirs) > 1 else []), "--fold", "--fast"]
+        server = [os.path.join(REPO, "cf-af3"), "-", f"--weights={dirs[0]}", f"--family={model}",
+                  *([f"--esm-weights={dirs[1]}"] if len(dirs) > 1 else []), "--fold"]
         jobs = []
         for name, _, inputs, fold, *_ in group:
             featurise, more = split(inputs)
@@ -187,6 +201,18 @@ def served_arm():
         print(f"{'served':22s} FAILED: {p}", flush=True)
     print(f"{'served':22s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
     return len(problems)
+
+
+def run_defaults_rows():
+    """--defaults (cpp/featurise/run_defaults.h) has a row for every model cf-af3 fetches (fetch.h's list, through
+    tables.inc's aliases): a model without one is refused by --defaults, which a user reads as a broken flag."""
+    feat = os.path.join(REPO, "cpp", "featurise")
+    fetch = open(os.path.join(feat, "fetch.h")).read()
+    models = re.findall(r'"([^"]+)"', re.search(r'static const std::vector<std::string> m = \{([^}]*)\}', fetch).group(1))
+    aliases = dict(re.findall(r'\{"([^"]+)", "([^"]+)"\}', re.search(r"familyAliases\(\).*", open(os.path.join(feat, "tables.inc")).read()).group(0)))
+    rows = set(re.findall(r'\{"([^"]+)", \{\d+, \d+, \d+(?:, \w+)?\}\}', open(os.path.join(feat, "run_defaults.h")).read()))
+    missing = [m for m in models if aliases.get(m, m) not in rows]
+    return None if not missing else "no --defaults row for " + ", ".join(missing)
 
 
 def main():
@@ -206,6 +232,8 @@ def main():
             verdict, failed = "FAILED: " + got["error"], failed + 1
         elif want and not write:
             ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT
+            # Compare the absolute pTM change at the four decimals printed by the binary.
+            ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
             if want.get("rmsd") is not None: ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= TOL_RMSD
             for cls in ("ligand", "nucleic"):     # bond rms may move 0.01 A
                 if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
@@ -218,6 +246,10 @@ def main():
         line = (f"{name:22s} " + (f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}"
                                    f"{got['ms']:7.1f} ms  " if "error" not in got else "") + verdict)
         print(line, flush=True)
+    if not only or "defaults" in only:
+        problem = run_defaults_rows()
+        print(f"{'--defaults rows':22s} " + ("ok" if problem is None else "FAILED: " + problem), flush=True)
+        failed += problem is not None
     if not only or "served" in only:
         os.makedirs(TMP, exist_ok=True)
         problem = served_seeds()

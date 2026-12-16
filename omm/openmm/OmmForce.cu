@@ -11,17 +11,20 @@
 #include "OmmIntegrator.h"
 #include <set>
 #include "../src/nonbonded.cuh"
+#include "../src/bonded.cuh"
 #include "openmm/OpenMMException.h"
 #include "openmm/Platform.h"
 #include "openmm/KernelImpl.h"
 #include "openmm/KernelFactory.h"
 #include "openmm/kernels.h"
 #include "openmm/common/CommonKernels.h"
+#include "openmm/common/ContextSelector.h"
 #include "openmm/internal/ForceImpl.h"
 #include "openmm/internal/ContextImpl.h"
 #include "openmm/internal/NonbondedForceImpl.h"
 #include "openmm/cuda/CudaContext.h"
 #include "openmm/cuda/CudaPlatform.h"
+#include "openmm/cuda/CudaKernelFactory.h"
 #include "openmm/serialization/SerializationProxy.h"
 #include "openmm/serialization/SerializationNode.h"
 #include <cmath>
@@ -134,21 +137,60 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
 //     it integrates (pending: recorded and not yet waited on)
 //   generation: moved when a force joins or leaves, so the others capture their graphs again (with or without the
 //     constants' upload)
+// from this many atoms the relist's kernels go ahead of the mesh and the exceptions (Nonbonded::relistFirst): under omm's
+// integrator ApoA1 540 -> 557 ns/day, Cellulose +0.5%, STMV +0.2%, and DHFR and JAC, under it, -1%; under OpenMM's
+// integrator ApoA1 438 -> 446, DHFR 1110 -> 1098
+constexpr int RELIST_FIRST_MIN = 50000;
 constexpr int OMM_RESORT = 50;   // a force's evaluations between re-sorts (omm's integrator places them in its graphs: OmmIntegrator.cuh)
+// the next step's positions handed to the engine by the step kernel that made them (omm's integrator, inside a graph):
+// what ommIn does at an evaluation's start - the float position at the atom's system index, an atom past its half skin
+// counted (an overflow atom up to cap, the relist flag past it), the drift since the re-sort, a position that is not
+// finite or far from its reference - done where the new position is in registers
+// (the gather too - the position at the atom's slot less its image, the slot's force zeroed - was tried: its writes are
+// scattered from the units' order, Cellulose 140.4 -> 138.7 ns/day, STMV 58.8 -> 56.9, DHFR +0.5%)
+struct OmmNextIn { double4* outD = nullptr;   // (the engine in double: its double positions too)
+                   float4* out = nullptr; const float4* ref = nullptr; const float4* sortRef = nullptr;
+                   int* flags = nullptr; unsigned* driftBits = nullptr; int* blown = nullptr; float far2 = 3e38f; int cap = 0; };
+// ...and the forces taken by it where they are: an atom's slot (slotOf) and the slots' forces
+struct OmmSlotForces { const float4* fslot = nullptr; const int* slotOf = nullptr; };
 struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* sinceSort = nullptr; cudaEvent_t done = nullptr; bool pending = false;
                  std::function<bool()> wantsDirect;
+                 // a barostat's move on the device (OmmBarostat.cuh; set by omm's integrator around the step it captures):
+                 // run between the engine's forces - evaluated with their energy, the list rebuilt first - and their way
+                 // out. baroOk: this force's engine can take one; boxMoved: the box a graph's moves left, for the host's
+                 // mirrors; volumeEnergy: the energy's part over the volume, times the volume
+                 std::function<void(cudaStream_t)> beforeOut; const int* relistIf = nullptr;   // (relistIf: the step after a move - the list rebuilt if this is set, the move accepted)
+                 // nextIn: this force's engine can take its next evaluation's positions from the step kernel (move: that
+                 // evaluation is a barostat's, with no overflow atoms); posIn: the step before did so - no ommIn
+                 std::function<bool(OmmNextIn&, bool)> nextIn; bool posIn = false;
+                 const std::vector<double> *sig = nullptr, *eps = nullptr;   // (the particles', as this context has them: pairLJTable)
+                 std::function<int()> excFree;   // (the exceptions the dynamics take, the engine's first: omm-md's loop in the integrator's graphs)
+                 // noOut: this evaluation's forces stay in the engine's slots - the step kernel adds them itself
+                 // (OmmSlotForces, where nextIn holds) - so no ommOut, and OpenMM's buffer holds the other forces alone
+                 bool noOut = false;
+                 std::function<bool()> baroOk; std::function<void(const double*, const double*, cudaStream_t)> boxMoved; std::function<double()> volumeEnergy;
                  // the list's settings by timing (omm's integrator, OmmIntegrator.cuh): tunable when the skins and the
                  // overflow cap were all left out; setList takes new ones (the list rebuilt at the force's next call)
                  std::function<void(ContextImpl&)> listOnly;   // (the list rebuilt for the context as it is, no forces: executeIn)
                  std::function<bool()> tunable; std::function<void(double&, double&, int&)> getList; std::function<void(double, double, int)> setList; };   // (true: the force wants to be called directly before more graphed steps)
 struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0;
+                   int paramGeneration = 0;   // (moved when an omm force's parameters on the device change, or its engine is built again: the integrator's own copies - omm-md's loop's exception terms - are read again)
                    // a barostat's move and the step after it (OmmBarostat.cuh, OmmIntegrator.cuh): OpenMM's barostat asks for
                    // the energy before and after its scaling, and every kernel behind those evaluations fills the force
                    // buffer too - so the buffer after the move holds the forces of the state the move left (the trial's
                    // when accepted; when rejected, the ones saved beside the coordinates, put back with them), and the
                    // step taken directly after it needs no third evaluation. evalsSinceStep: omm's force called since the
                    // last integration (the save is only good if the first energy came before it)
-                   int evalsSinceStep = 0; bool baroMoved = false, baroRejected = false, baroForcesOk = false; };
+                   int evalsSinceStep = 0; bool baroMoved = false, baroRejected = false, baroForcesOk = false;
+                   bool baroRigid = true;   // (the barostat scales molecules, not atoms: from OpenMM 8.6 any of the four may scale atoms)
+                   // inside omm's integrator's capture, from a graph's second step on: the end of the step before (evPrev,
+                   // recorded on OpenMM's stream after its step kernels). An omm force's kernels wait for that alone - not for
+                   // what OpenMM queues at a step's start (the momentum's removal, its buffers cleared: ~5 us of DHFR's 100),
+                   // which only the forces' way out needs (evaluate's waitOut)
+                   cudaEvent_t evPrev = nullptr; bool prevSet = false;
+                   const void* constsOf = nullptr;   // (the integrator kernel whose constants omm::IC holds: a context has one set)
+                   std::set<const void*> deviceForces;   // (OpenMM forces whose kernels here are omm's, all on the device - a CustomGBForce: OmmGB.cuh - which omm's integrator may take into its graphs)
+                   };
 static std::mutex ommSharedMu;
 static std::map<const void*, std::unique_ptr<OmmShared>> ommShared;
 static OmmShared& ommSharedOf(const CudaContext& cu) {
@@ -165,6 +207,7 @@ public:
     virtual void initialize(const System& system, const OmmNonbondedForce& force) = 0;
     virtual double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) = 0;
     virtual void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) = 0;
+    virtual void stepBegins() {}
 };
 class DelegateOmmNonbondedKernel : public OmmNonbondedKernel {
 public:
@@ -175,7 +218,8 @@ public:
         return inner.getAs<CalcNonbondedForceKernel>().execute(context, includeForces, includeEnergy, includeDirect, includeReciprocal);
     }
     void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) override {
-        const NonbondedForce f = force.toNonbondedForce(); inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, f, 0, f.getNumParticles(), 0, f.getNumExceptions());
+        nbf = force.toNonbondedForce();   // (the member: OpenMM's GPU kernels keep a reference to it)
+        inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, nbf, 0, nbf.getNumParticles() - 1, 0, nbf.getNumExceptions() - 1);
     }
 private:
     NonbondedForce nbf; Kernel inner;
@@ -194,7 +238,16 @@ public:
     }
     double executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal, bool listOnly = false);
     void copyParametersIn(ContextImpl& context, const OmmNonbondedForce& force);
+    void stepBegins() override { const int rc = cu.getStepsSinceReorder(); seen->stepAt[rc & 1] = rc; }
 private:
+    // what tells a step from positions set from outside (executeIn): OpenMM's reorder counter as the last two steps began,
+    // and whether it has reordered the atoms or loaded a checkpoint since (it calls its listeners for both, and owns them)
+    struct Seen : ComputeContext::ReorderListener {
+        int stepAt[2] = {-1, -1}; bool replaced = false;
+        void execute() override { replaced = true; stepAt[0] = stepAt[1] = -1; }
+    };
+    Seen* seen = nullptr; int* jumpFlag = nullptr;   // (jumpFlag: mapped)
+    bool atomsJumped(cudaStream_t st);
     void setup(ContextImpl& context);
     // the parameters as the force holds them (copyParametersToContext replaces them), the exceptions in the engine's
     // order (excOrder: the force's index of each), and the global values last applied
@@ -219,11 +272,12 @@ private:
     // (one a part set: the direct space, the mesh, both - OpenMM's reciprocal-space force group asking for them apart)
     cudaGraphExec_t gStep[4] = {}, gRebuild[4] = {}; cudaStream_t sCap = nullptr;
     const void *capPos = nullptr, *capForce = nullptr, *capIndex = nullptr;
-    void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3);
+    void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3, const std::function<void(cudaStream_t)>* beforeOut = nullptr);
     cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
     OmmShared* shared = nullptr; OmmLink link; int seenGeneration = -1;
     omm::HostSystem hsMass; double skinRoom = 1e9;   // (setList: the masses setSkins sorts hydrogens by; the skin a periodic box has room for)
     cudaStream_t holdSt = nullptr; cudaEvent_t evHold = nullptr;   // (evaluate: OpenMM's stream, held until the pairs)
+    cudaEvent_t waitOut = nullptr;   // (evaluate: what the forces' way out into OpenMM's buffer waits for - its clearing, on OpenMM's stream)
     // a context over several GPUs: OpenMM clears each device's force buffer on that device's own thread, which this
     // force - called on the context's thread - must wait for before it adds into the first device's (and the sum of the
     // devices' forces, on that thread after, is ordered after this force's kernels on the same stream)
@@ -245,6 +299,7 @@ CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
 
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
     force = &f; system = &sys; n = sys.getNumParticles();
+    cu.addReorderListener(seen = new Seen);
     if ((int)f.q.size() != n) throw OpenMMException("OmmNonbondedForce: its particle count is not the system's");
     if (f.dispersionCorrection && f.usesPeriodicBoundaryConditions() && f.method != NonbondedForce::LJPME) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
     // (the parameters held here from the start: an update before the first evaluation, which sets the engine up, is kept)
@@ -327,6 +382,10 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 // the slot forces into OpenMM's buffer, in its order (one gathered read an atom, its writes coalesced; in slot order the
 // three read-modify-writes were scattered, 4.4 us of a DHFR step to 2.x); and the next evaluation's relist flag and
 // overflow count zeroed - everything reading them has run (a memset node of its own costs ~4 us of a step in latency)
+// the relist flag set when *when is (the step after a barostat's accepted move on the device: the list is the old box's)
+__global__ void ommOrFlag(int* flags, const int* when) { if (*when) flags[0] = 1; }
+// (the flags zeroed for the next evaluation as ommOut does, where the step kernel takes the forces - OmmLink's noOut)
+__global__ void ommZeroFlags(int* flags) { flags[0] = flags[1] = 0; }
 template <bool ATOMIC, class F = float4>
 __global__ void ommOut(int n, const int* atomIndex, const int* slotOf, F* fslot, int padded, long long* force, int* flags) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k == 0) flags[0] = flags[1] = 0; if (k >= n) return;
@@ -351,7 +410,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         dropGraphs(); nb.reset(); excOrder.clear(); rebuildNext = true;
     }
     omm::HostSystem hs;
-    exceptionsChanged = false;
+    exceptionsChanged = false; if (shared) shared->paramGeneration++;
     hs.n = n; hs.nexc = ei0.size(); hs.cutoff = force->cutoff; hs.tol = 0;
     periodic = force->usesPeriodicBoundaryConditions();
     // CutoffNonPeriodic: a small system takes every pair within the cutoff directly (no list, no box: a launch or two),
@@ -430,6 +489,23 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     }
     // (omm's integrator steps directly - this force called - to let it be built again: the atoms past the internal box, or
     // exception pairs changed by updateParametersInContext)
+    // (...and its box with room: a box squeezed to where the skins are cut to fit - setBox's fitSkins, the host's - is OpenMM's barostat's)
+    link.baroOk = [this] {
+        if (!periodic || nb->prm.allPairs || nb->sorted || nb->sharedConsts || multiDevice || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
+        const double w = std::min({nb->width(0), nb->width(1), nb->width(2)});
+        return 0.9 * (0.97 * w / 2 - nb->rc) >= std::max(nb->skin0, nb->skinH0);
+    };
+    link.boxMoved = [this](const double* b, const double* o, cudaStream_t st) { nb->setBox(b, st, o, true); for (int k = 0; k < 3; k++) { box[k] = b[k]; boxO[k] = o[k]; } };
+    link.volumeEnergy = [this] { return nb->eBg * box[0] * box[1] * box[2] + dispCoef; };
+    nb->relistFirst = n >= RELIST_FIRST_MIN;
+    link.nextIn = [this](OmmNextIn& N, bool move) {
+        if (!periodic || bbox || nb->prm.allPairs || nb->sorted || nb->sharedConsts || multiDevice || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
+        const double w = std::min({nb->width(0), nb->width(1), nb->width(2)});
+        N.out = posq; N.outD = nb->prm.dbl ? posqD : nullptr; N.ref = nb->ref; N.sortRef = nb->sortRef; N.flags = flags; N.driftBits = nb->driftBits; N.blown = nb->blown;
+        N.far2 = (float)(0.25 * w * w); N.cap = move ? 0 : cap;
+        return true;
+    };
+    link.excFree = [this] { return nexcFree; }; link.sig = &sig0; link.eps = &eps0;
     link.wantsDirect = [this] { return exceptionsChanged || (internalBox && wantsGrowth()); };
     hsMass = omm::HostSystem(); hsMass.n = n; hsMass.full = true; hsMass.mass = hs.mass;
     link.listOnly = [this](ContextImpl& c) { try { executeIn(c, true, false, false, false, true); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); } };
@@ -478,6 +554,7 @@ void CalcOmmNonbondedKernel::applyParameters(ContextImpl& context, cudaStream_t 
     CK(cudaMemcpyAsync(qf, qfh.data(), n * 4, cudaMemcpyHostToDevice, st));
     if (qd) { qdh = q; CK(cudaMemcpyAsync(qd, qdh.data(), n * 8, cudaMemcpyHostToDevice, st)); }
     nb->setParameters(q, sg, ep, xq, xs, xe, st);   // (synchronises st: qfh is read by then)
+    if (shared) shared->paramGeneration++;
 }
 // NonbondedForce::updateParametersInContext's contract - the same particles and offsets' targets, new values, applied
 // now (a run of omm's integrator's graphs reads them from the device without calling the force) - and past it, which
@@ -504,7 +581,7 @@ void CalcOmmNonbondedKernel::copyParametersIn(ContextImpl& context, const OmmNon
 
 // an evaluation's kernels, on st (or captured from it): positions in, the list kept (rebuilt, or relisted past the cap
 // with the overflow atoms computed directly), the forces out into OpenMM's buffer
-void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut, int parts) {
+void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut, int parts, const std::function<void(cudaStream_t)>* beforeOut) {
     const int G = (n + 255) / 256;
     if (nb->sharedConsts) nb->uploadConsts(st);   // (another omm force in this context: its constants are on the device)
     const float4* ref = rebuild ? nullptr : nb->ref;
@@ -520,6 +597,11 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         // periodicity does not have: then the order, checked on the host once outside a capture, holds in every graph
         // after - OpenMM's integrator captures its steps too. With such a cutoff, checked at each reorder and never
         // captured: a graph replayed across a reorder would read the old order)
+        // (its kernels add into OpenMM's buffer as they go - no way out of their own for waitOut to hold: inside a capture
+        // they wait for the buffer's clearing on OpenMM's stream. Started from the step before's end alone they raced it,
+        // and a clear landing after them wiped forces already added: a vacuum protein with a CMMotionRemover, whose
+        // kernels at the step's start moved the clear later, blew up within 200 steps)
+        if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
         cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
         const bool canReorder = cu.getNonbondedUtilities().getUseCutoff();
         if (!multiDevice && !cu.getUseDoublePrecision() && n <= DIRECT_ORDER_MAX) {
@@ -542,7 +624,11 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     // the step, slowed the positions' way in, the gather and the relist ahead of the pairs (gatherSlots 20 -> 117 us on
     // Cellulose) and the pairs started 130 us later for it; held, it runs beside the pairs: 132.7 -> 138.8 ns/day there)
     auto release = [&](cudaStream_t s1) { if (holdSt) { CK(cudaEventRecord(evHold, s1)); CK(cudaStreamWaitEvent(holdSt, evHold, 0)); } };
-    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
+    // (posIn: the step kernel before this evaluation handed the positions in - OmmNextIn. A rebuild takes them again:
+    // it has no reference, so nothing is counted twice)
+    const bool handed = link.posIn && !rebuild; link.posIn = false;
+    if (handed) {}
+    else if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
     if (rebuild) {   // (a layout that did not fit is not taken: the old one's lists then relisted from where the atoms are)
@@ -550,12 +636,17 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         nb->beforePairs = [&](cudaStream_t s1) { nb->relistIfNotTaken(posq, s1); release(s1); };
     }
     else {
+        if (link.relistIf) ommOrFlag<<<1, 1, 0, st>>>(flags, link.relistIf);
         nb->gatherAndClear(posq, nullptr, 0, st);
-        nb->beforePairs = [&](cudaStream_t s1) { nb->relist(posq, s1, flags, nullptr); release(s1); };
+        // (before a barostat's move on the device the list is rebuilt whatever the drift: its trial reuses it)
+        nb->beforePairs = [&](cudaStream_t s1) { nb->relist(posq, s1, beforeOut ? nullptr : flags, nullptr); release(s1); };
         if (capNow > 0) nb->overflow = flags;
     }
     nb->forces(energy, st, true, parts);
     nb->beforePairs = nullptr; nb->overflow = nullptr;
+    if (beforeOut) (*beforeOut)(st);
+    if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
+    if (link.noOut) { link.noOut = false; ommZeroFlags<<<1, 1, 0, st>>>(flags); return; }
     if (nb->prm.dbl) {   // (double precision: the slots' forces in double)
         if (atomicOut) ommOut<true, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);
         else ommOut<false, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);
@@ -596,6 +687,25 @@ double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
                               " relative; omm's reach ~1e-7 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-7 or looser");
     return tol;
 }
+// whether any atom is over 0.1 nm, further than a step takes it, from where the engine last had it, or by smaller moves
+// a quarter of the box from where it was sorted (half is a blown run's: ommIn). A synchronisation
+template <typename P>
+__global__ void ommJumped(int n, const P* pos, const int* atomIndex, const float4* last, const float4* sortRef, float quarter, int* jumped) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    auto from = [&](const float4* ref) { const float4 r = ref[atomIndex[k]]; return norm3df(pos[k].x - r.x, pos[k].y - r.y, pos[k].z - r.z); };
+    if (__syncthreads_or(k < n && (from(last) > 0.1f || from(sortRef) > quarter)) && threadIdx.x == 0) *jumped = 1;
+}
+bool CalcOmmNonbondedKernel::atomsJumped(cudaStream_t st) {
+    cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
+    if (nb->prm.allPairs || cs != cudaStreamCaptureStatusNone) return false;   // (no list; omm's integrator steps directly after new positions)
+    if (!jumpFlag) CK(cudaHostAlloc(&jumpFlag, sizeof(int), cudaHostAllocMapped));
+    const void* pos = (const void*)cu.getPosq().getDevicePointer(); const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
+    const float quarter = 0.25 * std::min({nb->width(0), nb->width(1), nb->width(2)}); *jumpFlag = 0;
+    if (cu.getUseDoublePrecision()) ommJumped<<<(n + 255) / 256, 256, 0, st>>>(n, (const double4*)pos, atomIndex, posq, nb->sortRef, quarter, jumpFlag);
+    else ommJumped<<<(n + 255) / 256, 256, 0, st>>>(n, (const float4*)pos, atomIndex, posq, nb->sortRef, quarter, jumpFlag);
+    CK(cudaStreamSynchronize(st));
+    return *jumpFlag;
+}
 void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t st) {
     for (int attempt = 0;; attempt++) {
         const void* pos = (const void*)cu.getPosq().getDevicePointer();
@@ -621,7 +731,7 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     if (!parts && !listOnly) return 0;   // (listOnly: the list brought up to the box and positions as they are, no forces - after a barostat's rejected move)
     if (shared) shared->evalsSinceStep++;
     if (multiDevice) cu.getWorkThread().flush();
-    cu.pushAsCurrent();
+    ContextSelector selector(cu);   // (popped on an exception too)
     if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }
     else if (nb->needSetup || exceptionsChanged) setup(context);   // (its layout outgrew the engine inside a graph, or new exception pairs: built again)
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
@@ -647,7 +757,11 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     // to a force except as OpenMM's reorder counter, which a step moves by one and setPositions by one more: past one
     // since the last evaluation, the list is rebuilt rather than relisted from atoms that may be anywhere (an
     // evaluation between steps - getState - sees it unmoved, and needs nothing)
-    { const int rc = cu.getStepsSinceReorder(); if (rc != lastReorderCount && rc != lastReorderCount + 1) rebuildNext = true; lastReorderCount = rc; }
+    // (moved by one with no step begun at the count before, or a checkpoint loaded: the positions themselves are asked)
+    { const int rc = cu.getStepsSinceReorder(), last = lastReorderCount;
+      if (rc != last && rc != last + 1) rebuildNext = true;
+      else if (!rebuildNext && (seen->replaced || (rc != last && seen->stepAt[last & 1] != last))) rebuildNext = atomsJumped(st);
+      lastReorderCount = rc; seen->replaced = false; }
     const void* pos = (const void*)cu.getPosq().getDevicePointer();   // (non-const: setup may move nothing, but reads it again)
     const float4* corr = cu.getUseMixedPrecision() ? (const float4*)cu.getPosqCorrection().getDevicePointer() : nullptr;
     const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
@@ -695,16 +809,26 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         // (and with another omm force in the context, on OpenMM's stream: the two share the device's constants)
         if (shared->dynamicsOnly && (virtualSites || nb->sharedConsts)) {
             nb->nexcNow = nexcFree;
+            if (link.beforeOut) {   // (a barostat's move this step, as below - the sites move with their molecules)
+                if (parts != 3) throw OpenMMException("OmmNonbondedForce: a barostat's move on the device needs the force whole in the integration's force groups");
+                evaluate(st, rebuild, true, pos, corr, atomIndex, force, 0, false, parts, &link.beforeOut);
+            } else
             evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
             nb->nexcNow = -1;
         } else if (shared->dynamicsOnly) {
             if (!sDyn) { CK(cudaStreamCreateWithFlags(&sDyn, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&evDyn, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&link.done, cudaEventDisableTiming)); }
             nb->nexcNow = nexcFree;
-            CK(cudaEventRecord(evDyn, st)); CK(cudaStreamWaitEvent(sDyn, evDyn, 0));
+            CK(cudaEventRecord(evDyn, st));
+            if (shared->prevSet) { CK(cudaStreamWaitEvent(sDyn, shared->evPrev, 0)); waitOut = evDyn; }
+            else CK(cudaStreamWaitEvent(sDyn, evDyn, 0));   // (a graph's first step: the stream joins the capture here)
             if (!evHold) CK(cudaEventCreateWithFlags(&evHold, cudaEventDisableTiming));
             holdSt = nb->prm.allPairs ? nullptr : st;
+            if (link.beforeOut) {   // (a barostat's move this step: the energy with the forces, no overflow atoms - the list whole)
+                if (parts != 3) throw OpenMMException("OmmNonbondedForce: a barostat's move on the device needs the force whole in the integration's force groups");
+                evaluate(sDyn, rebuild, true, pos, corr, atomIndex, force, 0, true, parts, &link.beforeOut);
+            } else
             evaluate(sDyn, rebuild, false, pos, corr, atomIndex, force, cap, true, parts);
-            holdSt = nullptr;
+            holdSt = nullptr; waitOut = nullptr;
             CK(cudaEventRecord(link.done, sDyn)); link.pending = true;
             nb->nexcNow = -1;
         } else evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
@@ -719,7 +843,6 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         CK(cudaGraphLaunch(g, st));
     }
     nb->checkFlagsIfDue(st);
-    cu.popAsCurrent();
     return energy;
 }
 
@@ -744,7 +867,7 @@ public:
         kernel.getAs<OmmNonbondedKernel>().initialize(context.getSystem(), owner);
     }
     const OmmNonbondedForce& getOwner() const override { return owner; }
-    void updateContextState(ContextImpl&, bool&) override {}
+    void updateContextState(ContextImpl&, bool&) override { kernel.getAs<OmmNonbondedKernel>().stepBegins(); }
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
         // (NonbondedForceImpl's rule: the direct space in the force's group, the reciprocal in its own if it has one)
         const bool direct = owner.includeDirectSpace && (groups & (1 << owner.getForceGroup()));
@@ -757,23 +880,33 @@ public:
         std::map<std::string, double> m; for (size_t g = 0; g < owner.globalNames.size(); g++) m[owner.globalNames[g]] = owner.globalDefaults[g]; return m;
     }
     std::vector<std::string> getKernelNames() override { return {OmmNonbondedKernel::Name()}; }
-    void updateParametersInContext(ContextImpl& context, const OmmNonbondedForce& f) { kernel.getAs<OmmNonbondedKernel>().copyParametersToContext(context, f); }
+    void updateParametersInContext(ContextImpl& context, const OmmNonbondedForce& f) { kernel.getAs<OmmNonbondedKernel>().copyParametersToContext(context, f); context.systemChanged(); }
 private:
     const OmmNonbondedForce& owner; Kernel kernel;
 };
 ForceImpl* OmmNonbondedForce::createImpl() const { return new OmmNonbondedForceImpl(*this); }
-void OmmNonbondedForce::updateFromNonbondedForce(const NonbondedForce& changed, Context& context) { OmmNonbondedForce(changed).updateContextsForce(context); }
+void OmmNonbondedForce::updateFromNonbondedForce(const NonbondedForce& changed, Context& context, int source) { OmmNonbondedForce f(changed); f.source = source; f.updateContextsForce(context); }
 void OmmNonbondedForce::updateContextsForce(Context& context) const {
     ContextImpl& ci = const_cast<OmmNonbondedForce*>(this)->getContextImpl(context);
+    std::vector<OmmNonbondedForceImpl*> all, mine;   // (of several omm forces, the one made from the same NonbondedForce)
     for (ForceImpl* fi : ci.getForceImpls())
-        if (auto* impl = dynamic_cast<OmmNonbondedForceImpl*>(fi)) { impl->updateParametersInContext(ci, *this); return; }
-    throw OpenMMException("OmmNonbondedForce: the context has no OmmNonbondedForce to update");
+        if (auto* impl = dynamic_cast<OmmNonbondedForceImpl*>(fi)) { all.push_back(impl); if (source && static_cast<const OmmNonbondedForce&>(impl->getOwner()).source == source) mine.push_back(impl); }
+    if (all.empty()) throw OpenMMException("OmmNonbondedForce: the context has no OmmNonbondedForce to update");
+    if (all.size() > 1 && mine.size() != 1) throw OpenMMException("OmmNonbondedForce: cannot tell which of the context's omm forces to update: pass the object that one of them was made from, and don't copy the System after converting");
+    OmmNonbondedForceImpl* impl = (all.size() == 1 ? all : mine)[0]; impl->updateParametersInContext(ci, *this);
+    // and into the System's force, where a NonbondedForce's own changes are: Context::reinitialize, a new context and
+    // the System's XML start from it (the System's other contexts keep their own values, as OpenMM's do)
+    OmmNonbondedForce& f = const_cast<OmmNonbondedForce&>(impl->getOwner()); std::lock_guard<std::mutex> l(ommSharedMu);
+    f.q = q; f.sig = sig; f.eps = eps; f.ei = ei; f.ej = ej; f.eqq = eqq; f.esig = esig; f.eeps = eeps;
+    if (f.globalNames == globalNames) { f.globalDefaults = globalDefaults; f.particleOffsets = particleOffsets; f.exceptionOffsets = exceptionOffsets; }
 }
 void OmmNonbondedForce::updateParametersInContext(Context& context) { static_cast<OmmNonbondedForceImpl&>(getImplInContext(context)).updateParametersInContext(getContextImpl(context), *this); }
 
 // ---- the factory and the proxy
 KernelImpl* createIntegrator(std::string name, const Platform& platform, CudaContext& cu);   // (OmmIntegrator.cuh)
 KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu);     // (OmmBarostat.cuh)
+KernelImpl* createCustomGB(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context);   // (OmmGB.cuh)
+KernelImpl* createGBSAOBC(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context);   // (OmmGB.cuh)
 class OmmKernelFactory : public KernelFactory {
 public:
     KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
@@ -782,6 +915,18 @@ public:
             bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
             if (!omm || data.contexts.size() != 1) return new CommonApplyMonteCarloBarostatKernel(name, platform, *data.contexts[0]);
             return createBarostat(name, platform, *data.contexts[0]);
+        }
+        if (name == CalcCustomGBForceKernel::Name()) {   // (omm's, for a System with omm's force on one GPU; OpenMM's own otherwise)
+            bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
+            if (!omm || data.contexts.size() != 1) return CudaKernelFactory().createKernelImpl(name, platform, context);
+            return createCustomGB(name, platform, *data.contexts[0], context);
+        }
+        if (name == CalcGBSAOBCForceKernel::Name()) {   // (the same rule, and omm's integrator: OpenMM's hand-written GBSAOBC kernel
+                                                        // is faster than omm's generic ones step for step - 1062 against 962 ns/day on
+                                                        // DHFR's protein - and omm's win only by keeping the step in its graphs, 1153)
+            bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
+            if (!omm || data.contexts.size() != 1 || !dynamic_cast<OmmLangevinMiddleIntegrator*>(&context.getIntegrator())) return CudaKernelFactory().createKernelImpl(name, platform, context);
+            return createGBSAOBC(name, platform, *data.contexts[0], context);
         }
         // a context over several GPUs (DeviceIndex "0,1"): omm's force on the first, whose force buffer OpenMM sums the
         // others' into; omm's integrator takes one GPU (OpenMM's integrators take several)
@@ -811,8 +956,13 @@ public:
         node.setIntProperty("ommP", f.meshP).setDoubleProperty("ommC", f.splitC).setDoubleProperty("ommC1", f.windowC1);
     }
     void* deserialize(const SerializationNode& node) const override {
-        NonbondedForce* nbf = static_cast<NonbondedForce*>(SerializationProxy::getProxy("NonbondedForce").deserialize(node));
-        OmmNonbondedForce* f = new OmmNonbondedForce(*nbf); delete nbf;
+        // (ommFrom: the address of a NonbondedForce in this process, the node carrying omm's settings alone -
+        // omm_openmm.NonbondedForce, which has the force itself: its XML written and read back was 19 s for STMV's
+        // million particles. A serialized OmmNonbondedForce never has it: serialize writes the force whole)
+        OmmNonbondedForce* f;
+        if (node.hasProperty("ommFrom")) f = new OmmNonbondedForce(*reinterpret_cast<const NonbondedForce*>((uintptr_t)std::stoull(node.getStringProperty("ommFrom"))));
+        else { NonbondedForce* nbf = static_cast<NonbondedForce*>(SerializationProxy::getProxy("NonbondedForce").deserialize(node)); f = new OmmNonbondedForce(*nbf); delete nbf; }
+        f->source = node.getIntProperty("ommSource", 0);
         f->skin = node.getDoubleProperty("ommSkin", -1); f->skinH = node.getDoubleProperty("ommSkinH", -1); f->overflowCap = node.getIntProperty("ommOverflow", -1);
         f->meshP = node.getIntProperty("ommP", -1); f->splitC = node.getDoubleProperty("ommC", -1); f->windowC1 = node.getDoubleProperty("ommC1", -1);
         return f;
@@ -821,23 +971,62 @@ public:
 
 }  // namespace OmmPlugin
 
-#include "OmmIntegrator.cuh"
 #include "OmmBarostat.cuh"
+#include "OmmGB.cuh"
+#include "OmmIntegrator.cuh"
 namespace OmmPlugin { KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu) { return new OmmApplyMonteCarloBarostatKernel(name, platform, cu); } }
 
 extern "C" OPENMM_EXPORT void registerPlatforms() {}
 // for Python (omm_openmm.updateParametersInContext), which has the NonbondedForce and Context as SWIG pointers: 0, or 1
 // with the exception's message in err
-extern "C" OPENMM_EXPORT int ommUpdateParametersInContext(void* nonbonded, void* context, char* err, int errLen) {
-    try { OmmPlugin::OmmNonbondedForce::updateFromNonbondedForce(*static_cast<const NonbondedForce*>(nonbonded), *static_cast<Context*>(context)); return 0; }
+extern "C" OPENMM_EXPORT int ommUpdateParametersInContext(void* nonbonded, void* context, char* err, int errLen, int source) {
+    try { OmmPlugin::OmmNonbondedForce::updateFromNonbondedForce(*static_cast<const NonbondedForce*>(nonbonded), *static_cast<Context*>(context), source); return 0; }
     catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
+}
+// the device barostat's state (omm_openmm.barostat_state): 0 and out[0..34], 2 when the context's integrator makes no
+// moves on the device, 1 with the exception's message in err
+extern "C" OPENMM_EXPORT int ommBarostatState(void* context, double* out, char* err, int errLen) {
+    try {
+        auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
+        return i && i->barostatState(out) ? 0 : 2;
+    } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
+}
+// whether the context's omm integrator runs omm-md's loop in its graphs (omm_openmm.native_loop): 0 yes, 2 no - why in
+// err - and 1 with an exception's message in err
+// the list's settings timed again in the context's omm integrator's next graphs (omm_openmm.tune_list): 0, 2 when the
+// integrator is not omm's, 1 with an exception's message in err
+// 0 when the context's omm integrator has its list's settings (timed, or not to be), 3 while it is still timing them, 2
+// when the integrator is not omm's, 1 with an exception's message in err (omm_openmm.list_tuned)
+extern "C" OPENMM_EXPORT int ommListTuned(void* context, char* err, int errLen) {
+    try {
+        auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
+        if (!i) return 2;
+        return i->listTuned() ? 0 : 3;
+    } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
+}
+extern "C" OPENMM_EXPORT int ommTuneList(void* context, char* err, int errLen) {
+    try {
+        auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
+        if (!i) return 2;
+        i->retuneList(); return 0;
+    } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
+}
+extern "C" OPENMM_EXPORT int ommNativeLoop(void* context, char* err, int errLen) {
+    try {
+        auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
+        std::string why = "not an omm integrator";
+        const bool on = i && i->nativeState(why);
+        snprintf(err, errLen, "%s", on ? "" : why.c_str()); return on ? 0 : 2;
+    } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
 }
 extern "C" OPENMM_EXPORT void registerKernelFactories() {
     using namespace OmmPlugin;
     for (int i = 0; i < Platform::getNumPlatforms(); i++) {
         Platform& p = Platform::getPlatform(i);
         if (p.getName() == "CUDA") { p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory());
-                                    p.registerKernelFactory(ApplyMonteCarloBarostatKernel::Name(), new OmmKernelFactory()); }   // (OmmBarostat.cuh)
+                                    p.registerKernelFactory(ApplyMonteCarloBarostatKernel::Name(), new OmmKernelFactory());   // (OmmBarostat.cuh)
+                                    p.registerKernelFactory(CalcCustomGBForceKernel::Name(), new OmmKernelFactory());   // (OmmGB.cuh)
+                                    p.registerKernelFactory(CalcGBSAOBCForceKernel::Name(), new OmmKernelFactory()); }
         if (p.getName() != "CUDA") p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmDelegateFactory());   // (Reference, CPU, OpenCL, HIP...: OpenMM's own kernel)
     }
     SerializationProxy::registerProxy(typeid(OmmNonbondedForce), new OmmNonbondedForceProxy());

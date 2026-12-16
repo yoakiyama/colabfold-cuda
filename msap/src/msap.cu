@@ -422,7 +422,7 @@ inline void qOpmFast(float* pair, const float* m, int S, int L, int l, float* w)
   half* prod = scratch<half>("opm.prodh", (size_t)Ib * 16 * LC);
   const half* Wi = swigluWeight(O + "toPair", 256, 256);
   static bool attr = false;
-  if (!attr) { smemAttr(opmProjectK<float>, (int)SG_SMEM); smemAttr(opmProjectK<__nv_bfloat16>, (int)SG_SMEM); attr = true; }
+  if (!attr) { smemAttr(opmProjectK<float>, (int)sgSmem()); smemAttr(opmProjectK<__nv_bfloat16>, (int)sgSmem()); attr = true; }
   for (int i0 = 0; i0 < L; i0 += Ib) {
     const int ib = std::min(Ib, L - i0);
     // prod (col-major [(i, c)][(j, e)] = row-major [(i, c)][(j, e)]) = sum_s b[s][(j, e)] a[s][(i, c)]: both operands as
@@ -430,9 +430,9 @@ inline void qOpmFast(float* pair, const float* m, int S, int L, int l, float* w)
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)LC, ib * 16, S, &one, bs, CUDA_R_16F, (int)LC, as + (size_t)i0 * 16,
                     CUDA_R_16F, (int)LC, &zero, prod, CUDA_R_16F, (int)LC, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     const dim3 grid(256 / SG_BN, (L + SG_BM - 1) / SG_BM, ib);
-    if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
+    if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
                                                                     reinterpret_cast<__nv_bfloat16*>(pair), i0);
-    else opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair, i0);
+    else opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair, i0);
   }
 }
 inline void qOpm(float* pair, const float* m, int S, int L, int l, float* w) {
@@ -475,7 +475,7 @@ inline void qOpmFixed(float* pair, const float* m, int B, int S, int L, int l, c
   half* prod = scratch<half>("opm.prodh", (size_t)Ib * 16 * LC);
   const half* Wi = swigluWeight(O + "toPair", 256, 256);
   static bool attr = false;
-  if (!attr) { smemAttr(opmProjectK<float>, (int)SG_SMEM); smemAttr(opmProjectK<__nv_bfloat16>, (int)SG_SMEM); attr = true; }
+  if (!attr) { smemAttr(opmProjectK<float>, (int)sgSmem()); smemAttr(opmProjectK<__nv_bfloat16>, (int)sgSmem()); attr = true; }
   for (int b = 0; b < B; ++b) {
     const half *asb = as + (size_t)b * R * 16, *bsb = bs + (size_t)b * R * 16;
     for (int i0 = 0; i0 < L; i0 += Ib) {
@@ -483,9 +483,9 @@ inline void qOpmFixed(float* pair, const float* m, int B, int S, int L, int l, c
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)LC, ib * 16, S, &one, bsb, CUDA_R_16F, (int)LC, asb + (size_t)i0 * 16,
                       CUDA_R_16F, (int)LC, &zero, prod, CUDA_R_16F, (int)LC, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const dim3 grid(256 / SG_BN, (L + SG_BM - 1) / SG_BM, ib);
-      if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
+      if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
                                                                       reinterpret_cast<__nv_bfloat16*>(pair) + (size_t)b * P * 256, i0);
-      else opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair + (size_t)b * P * 256, i0);
+      else opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair + (size_t)b * P * 256, i0);
     }
   }
 }
@@ -598,7 +598,7 @@ inline std::vector<int> greedyRows(const std::vector<std::string>& rows, const s
 // The fused kernel against cuBLASLt's GEMM and the SwiGLU pass, 133,632 rows (5CAJ at 512): 2.61 ms against 3.61
 inline void msaTransitionFast(float* x, size_t P, int C, const std::string& Tn) {
   const int I = (int)dimOf("f/" + Tn + "transition2", 0);
-  if (I % SG_BN || C % 8) { fprintf(stderr, "the fused SwiGLU wants I a multiple of %d and C of 8 (%d, %d)\n", SG_BN, I, C); exit(1); }
+  if (I % SG_BN || C % 8) { fprintf(stderr, "the fused SwiGLU wants I a multiple of %d and C of 8 (%d, %d)\n", SG_BN, I, C); lfExit(1); }
   // (64 K rows a call: in a fold the fused kernel runs as fast at 64 K as whole - 2.49 ms a layer either way at 5CAJ -
   // where larger calls held 1.7 GB more at 512 x 1,023)
   const size_t chunk = std::min<size_t>(P, 65536);
@@ -715,28 +715,46 @@ inline bool checking = false;
 #define CHECK(...) do { if (checking) check(__VA_ARGS__); } while (0)
 
 static const char* USAGE =
-  "cf-msap --a3m=<alignment> --out=<dir> [--exact] [--depth=512] [--chain-breaks=i,j] [--weights=<dir>]\n"
-  "               [--embeddings | --contacts-only] [--cov=70] [--qid=15] [--no-query-bias] [--conservation]\n"
-  "               [--jacobian[=ACDE...] [--jacobian-full] [--batch=N]] [--no-fp8] [--mem] [--stages]\n"
-  "  writes <dir>/cb_contacts.npy and confind_contacts.npy [L][L], logits.npy [L][26] (the query's 26 tokens,\n"
-  "  ARNDCEQGHILKMFPSTWYVXBZUO-), subsample.a3m (the rows the model read), and with --embeddings query.npy [L][464]\n"
-  "  (the final MSA's query row) and pair.npy [L][L][256] (the pair after the last layer); seq_weights.npy [layers][S] the\n"
-  "  outer product's sequence weights, rows in subsample.a3m's order\n"
-  "  --cov, --qid: the rows kept before the greedy subsample, % coverage of the query and % identity to it (hhfilter's)\n"
-  "  --no-query-bias: uniform sequence weights in the outer product (the reference's turn_off_query_biasing)\n"
-  "  --conservation: conservation.npy [L][20] - each query position masked in turn, the LM head's amino-acid probabilities\n"
-  "    there (ARNDCEQGHILKMFPSTWYV)\n"
-  "  --jacobian[=ACDE...]: the categorical Jacobian - each query position mutated to each amino acid (all 20, or those\n"
-  "    named: the notebook's approximation is CERN), the change of every position's logits - jacobian_contacts.npy [L][L]\n"
-  "    (the notebook's jac_to_con); --jacobian-full also jacobian.npy [L][K][L][20] (base minus mutant)\n"
-  "    Both run with the first pass's sequence weights fixed (the notebook's fix_weights), --batch=N variants a pass\n"
-  "    (default: what fits the card, up to 16)\n"
-  "  --chain-breaks: the residue each chain after the first starts at (a ColabFold '#' header gives them)\n"
-  "  --exact: every activation float32 (the reference arm, ~4x slower; the pair is bf16 otherwise)\n"
-  "  --contacts-only: stop at the last contact head's layer (19 of 22) - no logits, no embeddings\n"
-  "  --no-fp8: on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
-  "  --mem: device memory in use at each phase, and the largest scratch buffers; --stages: each stage's time\n"
-  "cf-msap --oracle=<dump dir> [--check]    dev/tools/oracle/dump_msap.py's subsample, its stages compared\n";
+  "cf-msap - MSA Pairformer, natively: an alignment in, residue contacts out.\n"
+  "\n"
+  "usage: cf-msap --a3m=<alignment> --out=<dir> [options]\n"
+  "\n"
+  "  ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/\n"
+  "  ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/ --conservation --jacobian=CERN\n"
+  "\n"
+  "  The weights are exported once from the authors' checkpoint (pip install torch numpy huggingface_hub):\n"
+  "    python3 dev/tools/export_msap.py              (downloads it, writes weights/ beside the binary)\n"
+  "\n"
+  "OUTPUT (in --out=<dir>)\n"
+  "  cb_contacts.npy [L][L], confind_contacts.npy [L][L]   contact probabilities (Cb after layer 15, ConFind after 18)\n"
+  "  logits.npy [L][26]       the query's language-model logits, tokens ARNDCEQGHILKMFPSTWYVXBZUO-\n"
+  "  subsample.a3m            the rows the model read; seq_weights.npy [layers][S] their outer-product weights\n"
+  "  query.npy [L][464], pair.npy [L][L][256]   with --embeddings: the final MSA's query row, the last layer's pair\n"
+  "\n"
+  "OPTIONS\n"
+  "  --weights=<dir>          the exported weights (default: weights/ beside the binary)\n"
+  "  --depth=N                the subsample's depth (512)\n"
+  "  --cov=N --qid=N          rows kept before the subsample: % coverage of the query and % identity to it (70, 15)\n"
+  "  --chain-breaks=i,j       for a complex: the residue each chain after the first starts at (a ColabFold\n"
+  "                           '#len1,len2' header gives them too)\n"
+  "  --embeddings             also write query.npy and pair.npy\n"
+  "  --contacts-only          stop after layer 18, the last contact head (19 of the 22 layers run): no logits, no embeddings\n"
+  "  --no-query-bias          uniform sequence weights in the outer product (the reference's turn_off_query_biasing)\n"
+  "  --conservation           conservation.npy [L][20]: each query position masked in turn, the language-model head's\n"
+  "                           amino-acid probabilities there (ARNDCEQGHILKMFPSTWYV)\n"
+  "  --jacobian[=ACDE...]     the categorical Jacobian: each query position mutated to each amino acid (all 20, or those\n"
+  "                           named; CERN is the authors' notebook's shortcut) -> jacobian_contacts.npy [L][L]\n"
+  "  --jacobian-full          with --jacobian, also jacobian.npy [L][K][L][20] (base minus mutant)\n"
+  "  --batch=N                variants a pass for --conservation and --jacobian (default: what fits, up to 16)\n"
+  "\n"
+  "PRECISION AND DIAGNOSTICS\n"
+  "  --exact                  every activation float32, ~4x slower (the default stores f16, the pair bf16)\n"
+  "  --no-fp8                 on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
+  "  --mem                    device memory in use at each phase, and the largest scratch buffers\n"
+  "  --stages                 each stage's time\n"
+  "\n"
+  "DEVELOPMENT\n"
+  "  cf-msap --oracle=<dump dir> [--check]   dev/tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
 int main(int argc, char** argv) {
   processSettings(argc, argv);     // (the process's own flags, out of argv: af3/src/common.cuh)
@@ -744,6 +762,7 @@ int main(int argc, char** argv) {
   std::string weights, oracle, a3m, out, breaksArg; int maxDepth = 512; bool embeddings = false, contactsOnly = false;
   float cov = 0.7f, qid = 0.15f;
   bool conservation = false, jacobianAll = false, jacobianFull = false; std::string jacobian; int batchArg = 0;       // (the authors' notebook's defaults: coverage 70%, query identity 15%)
+  for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
@@ -765,7 +784,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--exact")) FAST = false;   // (as every port names it)
     else if (!strcmp(argv[i], "--fast")) {}               // (the default, accepted as every port accepts it)
     else if (!strcmp(argv[i], "--check")) checking = true;
-    else { fprintf(stderr, "unknown flag %s\n%s", argv[i], USAGE); return 1; }
+    else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
   }
   if (!FAST && std::find(argv + 1, argv + argc, std::string("--fast")) != argv + argc) {
     fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1;
@@ -781,6 +800,11 @@ int main(int argc, char** argv) {
     char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     std::string dir = n > 0 ? std::string(self, n) : "."; dir = dir.substr(0, dir.rfind('/'));
     weights = dir + "/weights";
+  }
+  if (access((weights + "/model.idx").c_str(), R_OK) != 0) {
+    fprintf(stderr, "Error: no MSA Pairformer weights in %s: export them first with python3 dev/tools/export_msap.py "
+            "(msap/README.md, \"Weights\"), or name another directory with --weights=\n", weights.c_str());
+    return 1;
   }
   M.load(weights);
   if (!oracle.empty()) M.load(oracle);
@@ -826,7 +850,9 @@ int main(int argc, char** argv) {
   for (int b : breaks) if (b <= 0 || b >= L) { fprintf(stderr, "a chain break at %d is outside 1..%d\n", b, L - 1); return 1; }
   const int C = 256, Cm = 464;
   // (the conditions ef2 keeps ESMFold2's pair bf16 under)
-  PAIR_BF16 = FAST && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() && bf16Mma();
+  // (the fused bf16 pair from 80 tokens, as before ESMFold2's small-pair forms lowered its own threshold: not measured here)
+  constexpr int MSAP_FUSED_MIN = 80;
+  PAIR_BF16 = FAST && C == 256 && L >= MSAP_FUSED_MIN && fused256Fits() && bf16Mma();
   const int depth = (int)M.meta("meta/depth"), cbLayer = (int)M.meta("meta/contactLayer"), cfLayer = (int)M.meta("meta/confindContactLayer");
   size_t R = (size_t)S * L, P = (size_t)L * L;
   printf("msap: %d rows x %d columns, %zu chains, %d layers%s (input %.0f ms)\n", S, L, breaks.size() + 1, depth,

@@ -18,7 +18,7 @@ case "$SM$J" in *[!0-9a]*) echo "--sm= takes a compute capability (80, 90a) and 
 cd "$(dirname "$0")/.."   # (this repository's root)
 NV="nvcc -std=c++17 -arch=sm_$SM"
 fail=0
-run() { echo "== $*"; "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst" || true; "$@" > /dev/null 2>&1 || fail=1; }
+run() { echo "== $*"; "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst|HELD|DIFFER" || true; "$@" > /dev/null 2>&1 || fail=1; }
 # the builds run --jobs=<n> at a time (16 by default): each is one nvcc of the whole header set, ~2 min, and
 # one after another the 55 of them were most of the suite's two hours with the box's other cores idle
 BL=$(mktemp -d)
@@ -35,6 +35,7 @@ built() {   # every build finished, its errors printed
 }
 build grad/test-flash -O1 grad/test_flash.cu
 build grad/test-bf16 -O1 grad/test_bf16.cu
+build grad/test-af2-frozen -O2 grad/test_af2_frozen.cu
 build grad/test-dropout-f64 -O2 -DGRAD_F64 grad/test_dropout.cu
 build grad/test-af2-block -O2 grad/test_af2_block.cu
 build grad/test-af2-block-f64 -O2 -DGRAD_F64 grad/test_af2_block.cu
@@ -42,6 +43,7 @@ build grad/test-af2sm -O1 grad/test_af2sm.cu
 build grad/test-af2io -O1 grad/test_af2io.cu
 build grad/test-af2io-f64 -O2 -DGRAD_F64 grad/test_af2io.cu
 build grad/test-af2sm-f64 -O2 -DGRAD_F64 grad/test_af2sm.cu
+build grad/test-af2loss -O2 grad/test_af2loss.cu
 build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu af2/src/fp8pair.cu
 build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
@@ -96,7 +98,7 @@ build grad/test-af3denoise -O1 --default-stream per-thread grad/test_af3denoise.
 build grad/test-af3denoise-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3denoise.cu
 build grad/test-af3embed -O1 --default-stream per-thread grad/test_af3embed.cu
 build grad/test-af3embed-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3embed.cu
-build grad/test-af3conf -O1 --default-stream per-thread grad/test_af3conf.cu
+build grad/test-af3conf -O1 --default-stream per-thread grad/test_af3conf.cu af3/src/fp8pair.cu
 build grad/test-af3tmpl -O1 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3tmpl-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3conf-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3conf.cu
@@ -115,6 +117,7 @@ built
 # the arithmetic's last bit, not a defect: it moved with an unrelated change of rounding, see README.)
 run grad/test-flash                                     # the flash attention against the bmm path it replaces
 run grad/test-bf16                                      # BF16 mode (bf16 storage, bf16 tensor cores) against float32, whole blocks
+run grad/test-af2-frozen --L=128 --S=64 --blocks=4      # frozen weights, DETERMINISTIC, forwardOnly
 run grad/test-dropout-f64                               # AF2 training dropout: the backward regenerates the forward's masks
 run grad/test-droplines   # (the AF3 lineage's dropout masks: OpenFold's and Boltz-2's shapes)
 for d in grad/data/af2-*/; do run grad/test-af2-block-f64 "$d" --gradcheck; done
@@ -122,6 +125,20 @@ for d in grad/data/af2-block*/ grad/data/af2-extra-block/; do run grad/test-af2-
 run grad/test-af2sm
 run grad/test-af2sm --input=af2/data-1brs --weights=af2/weights-model_1_multimer_v3   # (199 residues: past a 128-thread block)
 run grad/test-af2sm-f64
+# AF2's training losses (af2loss.h), and the structure module as AF2 trains it, against DeepMind's own code under
+# jax.grad and jax.vjp: an alphafold checkout (steineggerlab/alphafold main, `git archive` to ~/af2-loss-ref), JAX at
+# ~/.venv-lfjax and model_1_ptm's npz
+AFREF=$HOME/af2-loss-ref; AFNPZ=$HOME/lfjax/af2_params/params_model_1_ptm.npz; AFPY=$HOME/.venv-lfjax/bin/python
+if [ -d $AFREF/alphafold ] && [ -x $AFPY ] && [ -f $AFNPZ ]; then
+  al=$(mktemp -d)
+  run grad/test-af2loss --pdb=fixtures/1brs-crystal.pdb --out=$al/1brs --max-res=200 --clamped=0.7
+  run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2_loss_oracle.py $al/1brs
+  run grad/test-af2loss --pdb=fixtures/5caj-crystal.pdb --out=$al/5caj --clamped=0 --seed=3
+  run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2_loss_oracle.py $al/5caj
+  run grad/test-af2sm --dump=$al/sm
+  run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2sm_oracle.py $al/sm $AFNPZ
+  rm -rf "${al:?}"
+else echo "== af2_loss_oracle.py, af2sm_oracle.py: no alphafold checkout at $AFREF, JAX at $AFPY or $AFNPZ here"; fail=1; fi
 run grad/test-af2io
 run grad/test-af2io-f64
 run grad/test-af2model                                  # the whole model, pass 0, against JAX
@@ -146,6 +163,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   in=grad/data/af3-in-$2
   [ -d $in ] || cpp/featurise/af3-featurise $in --no-weights --family=$2 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE > /dev/null
   run grad/test-af3denoise --bundle=$1 --family=$2 --input=$in          # (OpenDDE's on its structural tokens)
+  run grad/test-af3denoise --bundle=$1 --family=$2 --input=$in --deterministic   # (DETERMINISTIC and frozen: to the bit)
   run grad/test-af3denoise-f64 --bundle=$1 --family=$2 --input=$in
   # the template embedder: 6MRR with its own crystal in two slots (every family; chai-1 through templateEmbedding alone)
   tin=grad/data/af3-tmpl-$2
@@ -428,6 +446,7 @@ run grad/test-bioemu2den
 run grad/test-bioemu2den --sigma=40
 run grad/test-bioemu2den-f64
 run grad/test-bioemu2trunk
+run grad/test-bioemu2trunk --deterministic            # (DETERMINISTIC and frozen: to the bit; test-bioemu2den always checks it)
 run grad/test-bioemu2trunk-f64
 run grad/test-rfd4p
 run grad/test-rfd4p --layer=12      # (pair updates on even layers only)

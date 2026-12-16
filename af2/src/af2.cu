@@ -1,8 +1,8 @@
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
 // checkpoints, as the reference runs them), from af2/export_input.mjs's features and
-// af2/export_weights.py's weights.
+// dev/tools/af2/export_weights.py's weights.
 //
-//   af2 <input dir> --bundle=<page bundle dir> [--delta=<dir>] [--out=fold.pdb] [--recycles=N]
+//   af2 <input dir> --weights=<dir> [--out=fold.pdb] [--recycles=N]   (af3-any-model's alphafold2/<model>*.bin.zst)
 //   af2 <input dir> --weights=<dir> [--oracle=<dir>] ...      (export_weights.py's: DeepMind's float32)
 //
 // With --oracle (af2/oracle.py's dump of the reference on this same input), pass 0 is checked
@@ -54,8 +54,9 @@ inline FILE* processErr() { return stderr; }
 #include "templates.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 #include "structure.cuh"
+#include "../../cpp/structure.h"
 #include "../../af3/src/profile.cuh"
-#include "../../cpp/featurise/af2_weights.h"   // the weight walk: the page's bundle read as published, no map
+#include "../../cpp/featurise/af2_weights.h"   // the weight walk: af3-any-model's checkpoint read as published
 // a chain's PDB letter, the page's (shared/af3/structure/pdb.js): upper case, lower case, then digits - it was 'A' + at
 // most 25, so a 27th chain on wrote as Z beside the 26th and every reader merged them (45 copies of 6MRR: 26 chains)
 inline char pdbChain(int k) {
@@ -163,8 +164,8 @@ static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector
 // /dev/shm, for --warm: folding it loads what the real input's fold will need while that is exported
 static std::string writeWarmInput(int L, int N, int E, int T) {
   std::string dir = "/dev/shm/af2-warm-" + std::to_string(getpid()) + "-" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) % 1000000);
-  if (mkdir(dir.c_str(), 0755) && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", dir.c_str()); exit(1); }
-  FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
+  if (mkdir(dir.c_str(), 0755) && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", dir.c_str()); lfExit(1); }
+  FILE* bin = openOut(dir + "/model.bin", "wb");
   std::string idx; size_t offset = 0;
   auto put = [&](char kind, const std::string& name, size_t n, float fv, bool cycle = false) {
     std::vector<uint32_t> v(n);
@@ -192,7 +193,7 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
   idx += "m meta/tokens " + std::to_string(L) + "\nm meta/msa_rows " + std::to_string(N) + "\nm meta/extra_rows " +
          std::to_string(E) + "\nm meta/passes 1\n";
   fclose(bin);
-  FILE* f = fopen((dir + "/model.idx").c_str(), "w"); fputs(idx.c_str(), f); fclose(f);
+  FILE* f = openOut(dir + "/model.idx", "w"); fputs(idx.c_str(), f); fclose(f);
   return dir;
 }
 // AlphaFold 3's confidence files beside the PDB, as af3 writes them (sampler.cuh) and the page's
@@ -201,11 +202,13 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
 // where the weights carry its head (the page's multimer bundle does not), the token layout - and
 // <stem>_summary_confidences.json (pTM, ipTM for a complex, mean pLDDT)
 static inline std::vector<float> contactsChunked(const float* pair, int L);   // (below)
+static inline void distogramChunked(const float* pair, int L, const std::string& path);   // (below)
+static LF_TLS bool saveDistogram = false;   // --save-distogram: <stem>_distogram.npy, the head's probabilities, as cf-af3's
 void writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
                              const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
                              const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
                              double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
-  std::string stem = pdb.size() > 4 && pdb.substr(pdb.size() - 4) == ".pdb" ? pdb.substr(0, pdb.size() - 4) : pdb;
+  std::string stem = pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
   size_t pairs = (size_t)L * L;
   std::vector<float> centres(64);
   for (int b = 0; b < 63; ++b) centres[b] = b * (31.f / 62) + 31.f / 124;
@@ -221,14 +224,18 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     contactPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(dg, pairs, cp);
     contact = download(cp, pairs);
   }
-  auto chainId = [&](int i) { return pdbChain(asym[i] - firstAsym); };
+  if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
+    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); lfExit(1); }
+    distogramChunked(pair, L, stem + "_distogram.npy");
+  }
+  auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
   auto matrix = [&](FILE* f, const std::vector<float>& m) {
     std::string j; appendMatrix2(j, m.data(), L); fwrite(j.data(), 1, j.size(), f);
   };
-  FILE* f = fopen((stem + "_confidences.json").c_str(), "w");
+  FILE* f = openOut(stem + "_confidences.json", "w");
   std::string chains, values;
   for (int i = 0; i < L; ++i) {
-    int aa = std::min(std::max(aatype[i], 0), 19);
+    int aa = std::min(std::max(aatype[i], 0), 20);
     for (int a = 0; a < 37; ++a) {
       if (mask37[aa * 37 + a] == 0) continue;
       char v[24]; snprintf(v, sizeof v, "%.2f", plddt[i]);
@@ -240,7 +247,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   if (!contact.empty()) { fprintf(f, " \"contact_probs\": "); matrix(f, contact); fprintf(f, ",\n"); }
   fprintf(f, " \"pae\": "); matrix(f, pae);
   fprintf(f, ",\n \"token_chain_ids\": [");
-  for (int i = 0; i < L; ++i) fprintf(f, "%s\"%c\"", i ? ", " : "", chainId(i));
+  for (int i = 0; i < L; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(i).c_str());
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < L; ++i) fprintf(f, "%s%d", i ? ", " : "", ri[i] + 1);
   fprintf(f, "]}\n");
@@ -273,7 +280,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     }
   }
   for (int a = 0; a < nc; ++a) chainPlddt[a] /= count[a];
-  f = fopen((stem + "_summary_confidences.json").c_str(), "w");
+  f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{");
   list(f, "chain_ptm", cs.ptm);
   if (nc > 1) list(f, "chain_iptm", cs.iptm);
@@ -353,6 +360,31 @@ inline std::vector<float> contactsChunked(const float* pair, int L) {
   releaseScratch({ "head.rowsT", "head.dgramHalf", "head.dgramHalfT", "head.contact" });
   return out;
 }
+// --save-distogram: the distogram head's probabilities (L x L x 64, the softmax over the bins), written a block of rows at
+// a time as contactsChunked computes them - the [pairs, 64] logits are never whole, on the device or on the host
+inline void distogramChunked(const float* pair, int L, const std::string& path) {
+  size_t R = std::max<size_t>(1, std::min<size_t>(L, AF2_CHUNK / ((size_t)L * 128)));
+  float* rowsT = scratch<float>("head.rowsT", R * L * 128);
+  float* a = scratch<float>("head.dgramHalf", R * L * 64); float* b = scratch<float>("head.dgramHalfT", R * L * 64);
+  FILE* f = openNpy(path, {(size_t)L, (size_t)L, (size_t)64});
+  for (size_t r0 = 0; r0 < (size_t)L; r0 += R) {
+    size_t r = std::min(R, (size_t)L - r0), rows = r * L;
+    linearB(pair + r0 * L * 128, "distogram_head/half_logits", -1, a, rows, 128, 64);
+    gatherColumnsK<<<blocks(rows * 128), 256, 0, STREAM>>>(pair, rowsT, L, 128, r0, r);
+    linearB(rowsT, "distogram_head/half_logits", -1, b, rows, 128, 64);
+    addK2<<<blocks(rows * 16), 256, 0, STREAM>>>(a, b, rows * 64);     // (a row's half plus the transposed pair's)
+    std::vector<float> p = download(a, rows * 64);
+    for (size_t q = 0; q < rows; ++q) {   // (max-shifted, the sum in double: af3.cu's)
+      float* v = p.data() + q * 64; float mx = v[0];
+      for (int k = 1; k < 64; ++k) mx = std::max(mx, v[k]);
+      double sum = 0; for (int k = 0; k < 64; ++k) { v[k] = std::exp(v[k] - mx); sum += v[k]; }
+      for (int k = 0; k < 64; ++k) v[k] = (float)(v[k] / sum);
+    }
+    fwrite(p.data(), sizeof(float), p.size(), f);
+  }
+  closeNpy(f, path);
+  releaseScratch({ "head.rowsT", "head.dgramHalf", "head.dgramHalfT" });
+}
 inline void paeChunked(const float* pair, int L, const std::function<void(const float*, size_t, size_t)>& onChunk) {
   size_t pairs = (size_t)L * L, per = std::max<size_t>(1, std::min(pairs, AF2_CHUNK / 64));
   float* lg = scratch<float>("head.paeChunk", per * 64);
@@ -370,6 +402,7 @@ static LF_TLS bool RAW_CONFIDENCES = false;
 // --tolerance=<A>: the page's early stop (shared/af2/model/recycle-convergence.js, ColabFold's compute_tol) -
 // after each pass from the second on, the RMS change of every C-alpha pair distance against the last pass,
 // over the sequence mask; the fold stops when it is strictly below this. 0 runs every pass.
+static LF_TLS bool saveEmbeddings = false, embeddingsOnly = false;
 static LF_TLS double TOLERANCE = 0;
 static double caPairChange(const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& mask, int L) {
   double sum = 0, weights = 0;
@@ -468,6 +501,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
     else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes);
+    if (tight) releaseScratch({ "tmpl.", "mtmpl." });      // (the triangle, attention and transition buffers cannot reuse these slots)
     if (t.T > 0) {
       templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, const_cast<float*>(t.msaMask) + (size_t)t.N * L);
       if (check && !multimer) {
@@ -487,14 +521,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     memReport("extra stack");
     // the main stack's MSA in bf16 through its blocks (MSA16, evoformer.cuh)
     {
-      static const int major = ccMajor();
       std::string q = "evoformer/evoformer_iteration/msa_row_attention_with_pair_bias/attention/query_w";
       std::string qc = "evoformer/evoformer_iteration/msa_column_attention/attention/query_w";
       // (a part with no bf16 tensor core holds it in f16: MSA16_HALF, evoformer.cuh)
 #ifdef MSA16_HALF_TEST
       MSA16_HALF = true;
 #else
-      MSA16_HALF = major < 8;
+      MSA16_HALF = !bf16Kernels();
 #endif
       MSA16 = FAST && !check && (t.msaOnes || MSA16_HALF || (!AF2_TIGHT && fitsSmem(oln::SMEM))) &&
               (MSA16_HALF || !flashRegStaged()) &&
@@ -527,6 +560,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("evoformer msa first row", t.msa, (size_t)L * 256, "o/full/msa_first_row");
       checkOracle("evoformer pair", t.pair, pairs * 128, "o/full/pair");
       checkOracle("single", single, (size_t)L * 384, "o/full/single");
+    }
+    // Recycled coordinates require the structure module on earlier passes.
+    if (saveEmbeddings && !warm && pass + 1 == passes) {
+      std::string stem = out.size() > 4 && (out.substr(out.size()-4) == ".pdb" || out.substr(out.size()-4) == ".cif")
+        ? out.substr(0, out.size()-4) : out;
+      writeNpy(stem + "_single_embeddings.npy", download(single, (size_t)L * 384), {(size_t)L, 384});
+      writeNpy(stem + "_pair_embeddings.npy", download(pairOut, pairs * 128), {(size_t)L, (size_t)L, 128});
+      if (embeddingsOnly) return;
     }
     memReport("evoformer"); so = structureModule(single, pairOut, L, positionScale);
     // (on a card short of room its pair-sized buffers given back - read by nothing past it, and the next pass's
@@ -583,7 +624,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // A fold at a shape the process has not folded runs pass 0 slowly on the host (its scratch grows, synchronously), so
   // nothing hides a capture there: such a fold runs pass 1 too and captures while the GPU runs THAT, one replay fewer.
   // (Was: 8 passes and up, a capture at pass 1 measured against a cold fold.)
-  bool graphs = oracle.empty() && (passes >= 2 || warm);
+  bool graphs = !saveEmbeddings && oracle.empty() && (passes >= 2 || warm);
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
@@ -666,7 +707,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       // the atoms, superposed onto the first pass's (the page aligns its passes to the first)
       std::vector<double> pts; std::vector<std::pair<int, int>> which;
       for (int i = 0; i < L; ++i) {
-        int aa = std::min(std::max(hAatype[i], 0), 19);
+        int aa = std::min(std::max(hAatype[i], 0), 20);
         for (int a = 0; a < 37; ++a) if (mask37[aa * 37 + a] != 0) {
           which.push_back({i, a}); for (int d = 0; d < 3; ++d) pts.push_back(pos[((size_t)i * 37 + a) * 3 + d]);
         }
@@ -678,7 +719,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       double R[9]; bestRotation(pts, passReference, R);
       std::string out; char line[128];
       for (size_t k = 0; k < na; ++k) {
-        int i = which[k].first, a = which[k].second, aa = std::min(std::max(hAatype[i], 0), 19);
+        int i = which[k].first, a = which[k].second, aa = std::min(std::max(hAatype[i], 0), 20);
         const double* p = &pts[k * 3]; double q[3];
         for (int d = 0; d < 3; ++d) q[d] = R[d * 3] * p[0] + R[d * 3 + 1] * p[1] + R[d * 3 + 2] * p[2] + passCentre[d];
         snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", (int)k + 1,
@@ -716,6 +757,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
     if (!graphs || tight || pass <= capturePass) {
       rest(check, pass);
+      if (embeddingsOnly && !warm && pass + 1 == passes) break;
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)
       tapPass(pass);
       if (settled(pass)) break;
@@ -732,7 +774,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto release = [&] {
     for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
     if (graph) CK(cudaGraphExecDestroy(graph));
+    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
   };
+  if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
       float* paeF = scratch<float>("tap.pae", pairs); float* tmF = scratch<float>("tap.tm", pairs);
@@ -792,9 +836,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       fprintf(stderr, "--raw-confidences needs the PAE head's logits whole, which a card this short of room never holds\n");
       return 1;
     }
-    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
     const std::vector<float> logits = download(paeLogits, pairs * 64);
-    FILE* lf = fopen((stem + "_pae_logits.f32").c_str(), "wb");
+    FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
     fwrite(logits.data(), 4, logits.size(), lf);
     fclose(lf);
     std::string j = "{\"plddt\": [";
@@ -806,7 +850,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     j += "], \"ptm\": " + std::string(b) + ", \"iptm\": ";
     snprintf(b, sizeof b, "%.9g", iptm);
     j += (std::isfinite(iptm) ? std::string(b) : std::string("null")) + "}\n";
-    FILE* jf = fopen((stem + "_raw_confidences.json").c_str(), "w");
+    FILE* jf = openOut(stem + "_raw_confidences.json", "w");
     fwrite(j.data(), 1, j.size(), jf);
     fclose(jf);
   }
@@ -817,11 +861,41 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaMemcpy(aatype.data(), Idev("aatype"), L * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(ri.data(), Idev("residue_index"), L * 4, cudaMemcpyDeviceToHost));
   int firstAsym = *std::min_element(asym.begin(), asym.end());
-  FILE* f = fopen(out.c_str(), "w");
+  const auto modelRi = ri;
+  if (M.has("output_residue_index")) ri.assign(M.i("output_residue_index"), M.i("output_residue_index") + L);
+  if (cifPath(out)) {
+    std::vector<ScoreAtom> atoms;
+    std::vector<float> bfactor((size_t)L * 37);
+    std::vector<int> carbon(L, -1), nitrogen(L, -1);
+    for (int i = 0; i < L; ++i) {
+      int aa = std::min(std::max(aatype[i], 0), 20);
+      for (int a = 0; a < 37; ++a) {
+        if (mask37[aa * 37 + a] == 0) continue;
+        ScoreAtom atom;
+        atom.slot = (size_t)i * 37 + a;
+        atom.chain = chainLabel(asym[i] - firstAsym + 1);
+        atom.res = atom.comp = RESTYPE3[aatype[i] > 19 ? 20 : aa];
+        atom.name = ATOM37[a]; atom.element = atom.name.substr(0, 1);
+        atom.seq = ri[i] + 1; atom.icode = ' '; atom.het = false; atom.molecule = 1;
+        if (atom.name == "C") carbon[i] = (int)atoms.size();
+        if (atom.name == "N") nitrogen[i] = (int)atoms.size();
+        atoms.push_back(atom); bfactor[atom.slot] = plddt[i];
+      }
+    }
+    // Authored numbering can have arbitrary gaps. Preserve implicit peptide
+    // topology explicitly in mmCIF, while real model-position gaps stay broken.
+    std::vector<std::pair<size_t, size_t>> links;
+    for (int i = 1; i < L; ++i)
+      if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
+        links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
+    try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
+    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+  } else {
+  FILE* f = openOut(out, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
   int serial = 1;
   for (int i = 0; i < L; ++i) {
-    int aa = std::min(std::max(aatype[i], 0), 19);
+    int aa = std::min(std::max(aatype[i], 0), 20);
     char chain = pdbChain(asym[i] - firstAsym);     // asym ids count from the first chain's
     for (int a = 0; a < 37; ++a) {
       if (mask37[aa * 37 + a] == 0) continue;
@@ -832,6 +906,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
   }
   fprintf(f, "END\n"); fclose(f);
+  }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
   writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
                    chainScores, chainLayout);
@@ -840,12 +915,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
   if (RELAX) {
+    if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); release(); return 1; }
     const auto r0 = std::chrono::steady_clock::now();
     std::string text; { FILE* rf = fopen(out.c_str(), "rb"); char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf); }
     // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another
     // --multi thread's capture)
     std::string summary, relaxed; { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary); }
-    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
     writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
@@ -858,18 +934,19 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 static LF_TLS bool DETACH = false;
 static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by returning, not by ending the process
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> (--bundle=<dir> [--delta=<dir>] | --weights=<dir>) [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
-  std::string weights, bundleDir, deltaDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
-  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
+  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
+  std::string weights, bundleDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
+  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast, which names the default, is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
     if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
-    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--bundle=", 9)) bundleDir = argv[i] + 9;      // the page's published bundle, as it is,
-    else if (!strncmp(argv[i], "--delta=", 8)) deltaDir = argv[i] + 8;        // models 2-5: their delta on model 1
+    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's checkpoint, or a float32 export
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
+    else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
+    else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
+    else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -883,25 +960,22 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--warm=", 7)) warmShape = argv[i] + 7;   // L,N,E,T: warm up at those shapes meanwhile
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
-    else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
+    else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
-  if (weights.empty() == bundleDir.empty()) { fprintf(stderr, "--bundle=<dir> [--delta=<dir>], or --weights=<dir>\n"); return 1; }
+  if (weights.empty()) { fprintf(stderr, "--weights=<dir> is required\n"); return 1; }
+  if (!lf::isFloat32ExportOrExit(weights)) { bundleDir = weights; weights.clear(); }
+  if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
+    fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
+    return 1;
+  }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   auto t0 = std::chrono::steady_clock::now();
   if (!weights.empty()) M.load(weights);
-  else                    // the page's bundle read as published, through the weight walk (cpp/featurise/af2_weights.h)
+  else                    // af3-any-model's alphafold2/<model>.bin.zst: DeepMind's checkpoint as published
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
-      lf::Json manifest = lf::parseJson(lf::weights::readText(bundleDir + "/manifest.json"));
-      std::string deltaModel;
-      if (!deltaDir.empty()) {
-        const lf::Json dm = lf::parseJson(lf::weights::readText(deltaDir + "/manifest.json"));
-        const lf::Json* h = dm.get("delta");
-        const lf::Json* name = h ? h->get("model") : nullptr;
-        deltaModel = name && name->isString() ? name->s : "";
-      }
       lf::weights::Shapes S; S.shape = shapes;
-      return lf::weights::af2WeightLines(manifest, S, deltaModel);
-    }, deltaDir);
+      return lf::weights::af2BlobWeightLines(S);
+    });
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   // short of room (shortPair) as AF3 decides it from Ampere on: when 18x the f32 pair does not fit the room this process
   // had at its first ask, where a 64th of the card sent a fold to the f32 pair and its blocked forms from ~1,700 residues
@@ -921,7 +995,7 @@ static int foldMain(int argc, char** argv) {
     SHARED_FAMILIES = { "sm.", "ftri.", "emb.", "tri.", "head.", "fatt.", "opm.", "gcol.", "fopm.", "tmpl.", "tatt.", "row.", "att.",
                         "fbias.", "col.", "mtmpl.", "tr.", "trib.", "ftatt.", "trow.", "fcol.", "fa.", "ftr.", "frow.", "p16." };
     for (const char* outer : { "tmpl.", "mtmpl." })
-      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "fbias.", "ftatt.", "ftr." }) SHARED_NESTED.push_back({ outer, inner });
+      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "trib.", "fbias.", "ftatt.", "ftr." }) SHARED_NESTED.push_back({ outer, inner });
     for (auto& p : std::vector<std::pair<std::string, std::string>>{ { "head.", "sm." }, { "fcol.", "fatt." }, { "frow.", "fatt." },
                                                                        { "fbias.", "fatt." }, { "frow.", "fbias." }, { "ftatt.", "fatt." },
                                                                        { "tatt.", "ftatt." }, { "ftatt.", "fbias." } })
@@ -991,7 +1065,7 @@ static int foldMain(int argc, char** argv) {
   if (!oracle.empty()) M.load(oracle);
   int rc = foldInput(oracle, out, recycles, profile, false, t0);
   if (DETACH && rc == 0) { printf("af2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
-  finish(rc);
+  return rc;
 }
 
 // `af2 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
@@ -1010,6 +1084,9 @@ static int multiMain(int argc, char** argv) {
       std::vector<char*> a{ argv[0] };
       for (auto& s : groups[g]) a.push_back(const_cast<char*>(s.c_str()));
       codes[g] = foldMain((int)a.size(), a.data());
+      // (a lane that fails - before it serves, or out of its server - ends the process: its serve directory would
+      // otherwise go unanswered while the others keep the process up, and a client wait on it for ever)
+      if (codes[g]) { fprintf(stderr, "af2 --multi: lane %zu exited %d - ending every lane\n", g + 1, codes[g]); lfExit(codes[g]); }
     });
   for (auto& t : threads) t.join();
   for (int c : codes) if (c) finish(c);

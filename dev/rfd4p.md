@@ -265,9 +265,26 @@ RTX PRO 6000 (16.35 -> 12.16 and 10.80 -> 8.34 at 512).
   allocated 16 rows long, the GEMMs run over the padded count, the gating and the contraction follow the stride -
   and 121 tokens go 1.80 -> 1.39 s. 🔴 It was found because cuBLASLt's FP8 GEMMs refuse such a count outright
   ("no algorithm"), which looked like the FP8 branch's bug and was the f16 path's tax all along. AF3, AF2 and
-  ESMFold2 were checked and do not have it (255 tokens costs what 256 does in each). An odd token count still pays
-  ~4% in the contraction, whose n x n planes have an odd leading dimension; curing that wants the planes on a
-  padded GRID, which every kernel that writes a norm would have to follow.
+  ESMFold2 were checked and do not have it (255 tokens costs what 256 does in each). An odd token count paid
+  more in the contraction than that: cuBLAS hands an odd n x n x n batch a Volta `align1` kernel (257 tokens: 370 us
+  a call where 258's is 230; 511 tokens was 8% of a generation).
+- **An odd token count's planes lie on a padded grid** (2026-11-29, from 127 tokens, where both fused triangle
+  kernels run). np = n + 1; a channel's plane is an np x np matrix with pair (i, j) at i * np + j and zeros in the
+  padding, so the contraction runs np x np x np on an aligned kernel and the padding adds nothing to a sum. Only the
+  two fused kernels follow the layout: they walk the grid's places and read or write pair i * n + j of z, the mask
+  and the norm statistics (`gridPair`, one division a block). A100, 60 steps, warm: 127 tokens 1.24 -> 1.21 s,
+  151 1.66 -> 1.59, 191 2.19 -> 2.08, 257 3.96 -> 3.76, 301 5.08 -> 4.80, 383 7.51 -> 6.76, 511 12.55 -> 11.49;
+  221..251 are level to 1.5% ahead, 101 and 129 unchanged. Against the CPU reference at 129 tokens the worst stage is
+  9.97e-4 where the plain layout's is 9.69e-4 (bound 5e-3). 🔴 What it costs: the input kernel is 10% slower on the
+  grid, measured with a grid of no padding at all - at 250 registers a thread the row mapping has nowhere to live -
+  and a single base pointer with a wrap mask was slower still (350 against 336 ms). Not taken: padding to a multiple
+  of 8 (even counts lose: 250 tokens 3.16 -> 3.25 s), and an aligned leading dimension under an odd n x n x n
+  (cuBLAS keeps the `align1` kernel: 249 tokens 3.20 -> 3.43). The pair transition's GEMMs split into whole sixteens
+  of pairs and the rest changed nothing.
+  Also measured and not taken, the same day: the input kernel's main loop on 2, 4 or 5 copy stages (3 is level with
+  4 and 5 at 128 / 256 / 512 tokens; 2 loses 2-3%), and the contraction through cuBLASLt on a named tile - 128x128
+  is 1% ahead of cuBLAS's own pick at 288 and 320 tokens and level at 160..258 and 352..448, the other seven
+  candidates level or behind.
 - **The triangle's input side is af3's tiled GEMM at this model's widths.** The fused a/b projection, its gates,
   the mask and `linear_g` were two cuBLAS GEMMs and `gatePlanes`, a pass that read four plane sets to write two.
   `af3/src/triingemm.cuh` already does all of it in one kernel for the 384-channel AF3-lineage models - a 128 x 128
@@ -309,6 +326,33 @@ operands, 1.1 TB/s) - so what is left is traffic.
 Held to the CPU reference's stages at 1.09e-03 (`--fast`), the exact arm unchanged. On the L4 this build was timed
 against the third round's and not gated (the session was stopped at the timings); the A100's gate is green on a
 re-recorded baseline.
+
+### Fused triangle output (`rfd4p/src/triout.cuh`)
+
+`af3/src/fused256.cuh`'s `triangleOutK` adapted to RFD4-Proteina's rectangular `cH = 256 -> cZ = 384` output width
+(Ampere on, `--fast`). Replaces `planeStatsK` + `linear_z` `cublasGemmEx` + `foldGateAddThenLnK`, eliminating the
+50 MB `y0` round-trip per triangle (at 256 tokens) and covering both `nextStats` (`triin.cuh` raw form) and
+`nextNorm` (`half` and `__nv_fp8_e4m3`). Uses `sigmH` (`tanh.approx`) for the gate and norms `nextNorm` from the
+f16-rounded `z`.
+
+Interleaved warm 60-step generation (`--fast`, FP8 transition on / `--no-fp8`):
+
+| card | 128 tokens | 256 | 512 |
+|---|---:|---:|---:|
+| A100 (`sm_80`, Ampere) | 1.25 → **1.18 s** (-6%) | 3.38 → **3.21 s** (-5%) | 11.82 → **11.16 s** (-6%) |
+| RTX A6000 (`sm_86`, Ampere) | 1.84 → **1.73 s** (-6%) | 5.91 → **5.44 s** (-8%) | 22.97 → **21.14 s** (-8%) |
+| L40S (`sm_89`, Ada, FP8 on) | 0.92 → **0.88 s** (-5%) | 3.75 → **3.52 s** (-6%) | 16.20 → **14.64 s** (-10%) |
+| L40S (`sm_89`, Ada, `--no-fp8`) | 1.01 → **0.96 s** (-5%) | 4.22 → **3.96 s** (-6%) | 17.41 → **15.96 s** (-8%) |
+| RTX 5090 (`sm_120`, FP8 on) | 0.74 → **0.72 s** (-3%) | 2.45 → **2.30 s** (-6%) | 9.96 → **9.00 s** (-10%) |
+| RTX 5090 (`sm_120`, `--no-fp8`) | 0.80 → **0.79 s** (-2%) | 2.80 → **2.62 s** (-6%) | 11.04 → **10.08 s** (-9%) |
+| GB10 (`sm_121`, FP8 on) | 2.93 → **2.78 s** (-5%) | 11.84 → **10.67 s** (-10%) | 47.94 → **43.39 s** (-9%) |
+| GB10 (`sm_121`, `--no-fp8`) | 3.29 → **3.08 s** (-6%) | 13.08 → **11.63 s** (-11%) | 51.43 → **45.84 s** (-11%) |
+
+T4 (`sm_75`) is gated off via `ccOf() < 80` (matching `triInAvailable`). Full `rfd4p/gate.py` structural checks pass on
+GB10 and RTX 5090 (signatures shift vs. the A100 non-FP8 baseline as expected on a chaotic sampler; A100's baseline
+was re-recorded with `--write` on 2026-11-29, where the port also matches the CPU reference as before: worst stage 1.11e-3 against 1.09e-3, bound 5e-3), and `rfd4p/gate.py --only=gate-fold,gate-oracle-motif,checks,refusals` passes on A6000
+and L40S. Designability at 128 tokens on GB10 (16 designs, `ef2-fast-600m` refolds): 13/16 (`< 2 Å`, median 0.43 Å,
+mean pLDDT 90.0) with FP8 on, 12/16 (median 0.35 Å, mean pLDDT 89.2) with `--no-fp8`. `--exact` is untouched.
 
 ### Measured and NOT taken
 
@@ -387,7 +431,7 @@ for a weight and then a bias left both names pointing at the bias.
 
 ## The published int8 bundle
 
-`--int8=model-rfd4p-int8` reads the bundle `sokrypton/rfd4-proteina-webgpu` publishes, as the page
+`--weights=model-rfd4p-int8` reads the bundle `sokrypton/rfd4-proteina-webgpu` publishes, as the page
 does: 11 core shards, 331 MB, int8 codes with a float16 scale a block of 64, decoded on the device
 into the same names the float32 export writes. The architecture scalars come from its `config.json`
 where the export writes them as `m meta/...`, so the port sizes itself identically either way.
@@ -476,7 +520,7 @@ else on the path.
 
 ```
 ./cf-rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb
-./cf-rfd4p --job=<job.json> --int8=model-rfd4p-int8 --out=design.pdb
+./cf-rfd4p --job=<job.json> --weights=model-rfd4p-int8 --out=design.pdb
 ```
 
 🔴 **THE SECOND LINE IS A WHOLE DESIGN WITH NO FLOAT CHECKPOINT**, which is the difference between
@@ -652,8 +696,9 @@ indeterminate on both sides.
 **The coordinate-group rules upstream enforces, both ports now.** A C_CRDGRP group may not cover
 a C_CRD atom ("Coordinate group 0 must match absolute coordinate conditioning; modify C_CRD
 first"), a group needs live coordinates to take its shape from, and a C_CRD edit that breaks a
-saved group CLEARS its targets (`on_internal_coord_mismatch="clear"`) where a C_CRDGRP edit
-refuses. Three of the gate's own cases were jobs upstream refuses - `gate-crdgroups.json` and two
+saved group CLEARS its targets (`on_internal_coord_mismatch="clear"`), as a C_CRDGRP edit
+does (natively; spec.js still refuses that one).
+Three of the gate's own cases were jobs upstream refuses - `gate-crdgroups.json` and two
 synthetic CIFs in `check-cif.mjs` - held only to each other; each is rewritten into one upstream
 accepts, and the two refusals are in the gate's list.
 
@@ -854,7 +899,7 @@ o2`), exact. Two featuriser parameters it needed, both defaulting to what the pa
 
 - 🔴 **`--msa-mask=0`.** Our AF2 masks its alignment's centres as ColabFold does (BERT, 15%); the
   oracle's `pct_seq_mask` is 0, and a single sequence masked is a different query.
-- 🔴 **`--template-pad=zero`.** A complex's chain with no template: ColabFold - and the page - give
+- 🔴 **`--template-pad=zero`** (now the default). A complex's chain with no template: the page gives
   it a mock template of gaps, AlphaFold-Multimer's own pipeline (`_pad_templates`) zeros, so restype
   0, which the template stack reads unmasked. Upstream's worker is DeepMind's pipeline; the gate
   found the binder chain's 68 residues reading 21 here and 0 there.
@@ -1605,3 +1650,74 @@ forced the long form at any size - as `af3`'s big-input paths were forced - and 
 every oracle case both ways for exactly that reason, until 6809482 removed the flag (under --fast the long form is
 the only form now, `longForm` in rfd4p/src/trunk.cuh). An untested branch that fires only on inputs
 nobody gates is how a port grows a second, wrong implementation.
+
+## Moved from the README (2026-11-30)
+
+From the opening section (the pointer to these notes):
+
+The development notes - how each stage is held to its reference, the speed work, what was measured and not taken -
+are in [`dev/rfd4p.md`](../dev/rfd4p.md).
+
+From "Quick start" - the example-jobs paragraph and task table, kept here for the preset names the rewritten
+README dropped:
+
+Example jobs, each a working file, are in `cpp/rfd4p/featurise/` (`gate-*.json`, and `gate-examples.yaml` in
+upstream's YAML shape). The structures the presets design against are in `fixtures/examples/`, and raw PDB entries
+in `fixtures/rcsb/`. An input path in a job is relative to the job file.
+
+| task | example job | what it does |
+|---|---|---|
+| unconditional | `gate-fold.json`, `gate-pair.json` (two chains), `gate-oracle-uncond.json` | contig segments only, no input |
+| fold-conditioned | `gate-metrics.json`, `gate-conditions-interactions.json` | secondary structure (`C_SEC`) and CATH (`C_CATH`) conditions |
+| motif scaffolding, indexed | `gate-oracle-motif.json` (`motif_idx_1prw`) | a motif kept at fixed positions in a new scaffold |
+| motif scaffolding, unindexed | `gate-unindexed.json` (`motif_unidx_1prw`) | the motif placed wherever the model puts it |
+| internal coordinate groups | `gate-oracle-groups.json`, `gate-crdgroups.json` | motifs that keep their shape but not their frame (`C_CRDGRP`) |
+| protein-protein interface | `gate-oracle-ppi.json` (`ppi_pdl1`), `gate-oracle-binder.json`, `gate-examples.yaml` (`--example=binder`) | a binder against a target chain, with hotspots (`C_HOT`) |
+| DNA binding | `gate-oracle-dna.json` (`dna_7m5w`), `gate-raw-bcif.json` | a protein against a DNA duplex |
+| small-molecule binding | `gate-oracle-sm.json` (`sm_sam`), `gate-oracle-disco.json` | a binder around a ligand, chirality kept |
+| a raw PDB entry as input | `gate-raw-6mrr.json`, `gate-raw-1brs.json`, `gate-structure-contig.json` | a contig and conditions over a deposited structure |
+| mixed polymers | `gate-mixed.json` | protein, DNA and RNA segments generated together |
+| partial diffusion | `gate-partial-1brs.json`, `gate-partial.json`, `gate-partial-t.json`, `gate-partial-couple.json` | a known structure noised part-way and denoised: a diversified scaffold |
+| inverse folding | `gate-inverse.json` | the backbone held, the sequence and side chains redesigned |
+| sampler settings | `gate-sampling.json` | upstream's `sampling` block (below) |
+
+From "The job file" - the opening sentences as they were written:
+
+A job is RFD4-Proteina's condition spec, as JSON or YAML. YAML may hold several named examples with `global_args`
+folded into each; `--example=<name>` picks one (a file with several and no `--example=` is refused).
+
+From "Flags" - the featurised-directory, oracle-arm and standalone-featuriser paragraph:
+
+`./cf-rfd4p <input dir> (--weights=<bundle> | --weights=<dir>) ...` folds an already featurised directory, and
+`--oracle=`, `--gen-oracle=`, `--enc-oracle=`, `--generate=`, `--encoder=` and `--dump-sample=` compare the port with
+its references stage by stage; they are described in [`dev/rfd4p.md`](../dev/rfd4p.md). The featuriser alone is
+`cpp/rfd4p/featurise/rfd4p-featurise <out dir> --spec=<job> --generate --weights=<bundle>` (`--ccd=<file>` reads a
+local CCD there).
+
+From "The gate" - the last sentence:
+
+The byte-for-byte gate against RFD4-Proteina's JavaScript reference is LocalFold's.
+
+From the opening section - the task list, now folded into one sentence pointing at the example table:
+
+It runs every task RFD4-Proteina's shipped presets cover: unconditional design, fold-conditioned design (CATH and
+secondary structure), motif scaffolding (indexed and unindexed), protein-protein interface (binder) design, DNA
+binding, small-molecule binding, partial diffusion and inverse folding.
+
+From "Outputs" - the metrics and refolding bullets in full, with the key names the rewritten README left out:
+
+- `--metrics=<file.json>`: upstream's inline design metrics for each design, keyed as upstream keys them
+  (`clash_metrics.frac_atoms_clashing_1p5A`, `sse_accuracy.overall_accuracy`, ...) - amino-acid composition, bond
+  lengths, clashes, hotspot obedience, sequence and sequence-probability adherence, P-SEA secondary structure and its
+  accuracy against `C_SEC`, the unindexed insertion mapping, sequence identity to the input, the motif RMSDs
+  (`design_motif_allatom_rmsd`, its unindexed twin, `ca_rmsd_to_input`) - and the pre-oracle verdict, filter by
+  filter. Which are computed follows the job's `metrics_tags`: an untagged job gets the composition and the
+  unknown-residue filter alone.
+- `--refold`: each design that passes the filters is refolded from its sequence with `./cf-af3` (or `./cf-af2` with
+  `--refold=af2`, protein-only designs), which must be built beside `cf-rfd4p`, as upstream's evaluation refolds with
+  AlphaFold 3 or 2. It writes `<design>.refold.json` - the oracle's confidences (`oracle.overall_plddt`,
+  `oracle_ppi.min_ipae_coi`, ...), the design-against-refold RMSDs (`refolded_backbone_rmsd`, ...) and the pass
+  criteria (`ppi.pass`, `motif_scaffold.pass`, `disco`, ...) under the job's refolding tags
+  (`unconditional_refolding`, `ppi_refolding`, `dna_refolding`, `sm_binder_refolding`, `motif_scaffold_refolding`,
+  `disco_refolding`, `apo_refolding`) - and, under `<design>_refold/`, the refold's job, files and structure.
+

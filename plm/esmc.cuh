@@ -8,9 +8,9 @@
 //   x    = x + swiglu(LN(x; ffn_norm) @ fc1) @ fc2
 //
 // esmcTower hands every hidden state to its caller - the embedding, each block's, and the last one after the final
-// LayerNorm - which is what ESMFold2's shim mixes (ef2/src/shim.cuh). Weights under "c/" (the ESM-C
-// bundle, or ESM-C 6B's resident int8 codes: an export's, or af3-any-model's lm/esmc.bin.zst under its own names,
-// towerKey); its float32 building blocks are ef2's ops.cuh.
+// LayerNorm - which is what ESMFold2's shim mixes (ef2/src/shim.cuh). Weights under "c/" (af3-any-model's
+// lm/esmc*.bin.zst under its own names, towerKey: int8 codes kept resident); its float32 building blocks are ef2's
+// ops.cuh.
 #pragma once
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
@@ -193,26 +193,9 @@ inline void softmaxSeq(float* S, const int* seq, int rows, int totalRows, float 
 
 struct Esmc { int rows, model, heads, ffn, layers, pair; float residualScale = 1.f; };
 
-// --fast: the tower's four matrices a block run on their f16 mirror, and their f32 copy is dropped from
-// the device (compactTowerWeights): 2.2 GB of the 2.9 GB of weights, never read again in f32
-inline bool towerHalf(const std::string& name) {
-  if (name.rfind("c/blocks/", 0)) return false;
-  for (const char* m : {"/qkv/weights", "/attn_out/weights", "/fc1/weights", "/fc2/weights"})
-    if (name.size() > strlen(m) && !name.compare(name.size() - strlen(m), strlen(m), m)) return true;
-  return false;
-}
-// a RESIDENT int8 matrix (ESM-C 6B, tools/export_esmc6b.py): [out, in] codes with a float16 scale a row, expanded
-// to float16 in scratch for one GEMM - the tower is 6.4 GB as codes and 12.7 GB as float16, which no T4 holds
-__global__ void expandRowsInt8K(const signed char* __restrict__ q, const __half* __restrict__ scale,
-                                __half* __restrict__ w, int block) {
-  int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
-  if (col < block) {
-    size_t idx = (size_t)row * block + col;
-    w[idx] = __float2half(__half2float(__ldg(scale + row)) * (float)__ldg(q + idx));
-  }
-}
-// ...and af3-any-model's (its lm/esmc.bin.zst as published): [in, out] codes with a float32 scale a column of `out`
-// (and a block of rows), expanded the same way into [in, out]
+// a RESIDENT int8 matrix, af3-any-model's (lm/esmc*.bin.zst as published): [in, out] codes with a float32 scale a column
+// of `out` (and a block of rows), expanded to float16 in scratch for one GEMM - ESM-C 6B is 6.4 GB as codes and 12.7 GB
+// as float16, which no T4 holds
 __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
                                    int out, int g) {
   int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
@@ -222,33 +205,32 @@ __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const floa
   }
 }
 // a block matrix the device holds as int8 codes, an export's ([out, in], "<name>T") or the blob's ([in, out])
-inline bool towerResident(const std::string& w) { return M.isResident("c/" + w + "T") || M.isResident(towerKey(w)); }
-// --fast on a card with FP8 tensor instructions (fp8Tensor: a GB10): the tower's four GEMMs a block in e4m3 through
-// cuBLASLt, f32 accumulation and out. Each matrix held e4m3 [out][in] (the TN layout an FP8 GEMM takes) at a per-tensor
-// scale (448 / max|W|), made once from its f16 mirror on the device; each GEMM's f16 input scaled per tensor the same way
-// (its max found on the device - ESM-C 6B's states are large, so no fixed range), both scales handed to cuBLASLt as device
-// pointers. 1.7x on the tower's GEMMs at 514 and at 1,026 rows on a GB10 (60 against 102 ms of 80 layers at 514). An
-// approximation.
-__global__ void absMaxHK(const half* __restrict__ x, size_t n, unsigned* __restrict__ amax) {
+inline bool towerResident(const std::string& w) { return M.isResident(towerKey(w)); }
+// --fast on a card with FP8 tensor instructions (Ada, Hopper, Blackwell: cuBLASLt's e4m3 GEMMs, wgmma on Hopper): the
+// tower's four GEMMs a block in e4m3, f32 accumulation, as biohub's esm runs ESM-C (esmfold2/fp8.py): each weight held
+// e4m3 [out][in] (the TN layout an FP8 GEMM takes) with a scale an OUTPUT row (max|W| over the row / 448), made once on
+// the device from what the tower already holds; each GEMM's f16 input quantised a ROW at a time the same way (ESM-C 6B's
+// states carry a few large channels, so one scale a tensor leaves an ordinary row a handful of levels). cuBLASLt before
+// 12.9 has no row-wise scales, so the GEMM runs unscaled into f32 and towerFp8EpilogueK applies both scales on the way
+// into the output (and the residual add). An approximation, measured against the f16 tower in docs.
+// The copy is 1 byte a weight beside the tower's own (6.4 GB for ESM-C 6B), so it is made only where the card has room
+// for all of it, decided once a model for the whole tower (towerFp8Decide) - a fold never mixes the two forms.
+inline bool towerFp8Possible() {
+  return FAST && !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && ccOf() >= 89;
+}
+inline int TOWER_FP8 = -1;                      // -1 undecided, 0 the f16 tower, 1 the e4m3 copy
+// sw[o] = max_i |w(o, i)| / 448, w f16 [in][out] (a column a thread: coalesced across the warp)
+__global__ void towerColAmaxK(const half* __restrict__ w, float* __restrict__ sw, int in, int out) {
+  int o = blockIdx.x * blockDim.x + threadIdx.x;
+  if (o >= out) return;
   float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
-    m = fmaxf(m, fabsf(__half2float(x[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  if ((threadIdx.x & 31) == 0) atomicMax(amax, __float_as_uint(m));      // (non-negative floats order as their bits)
+  for (int i = 0; i < in; ++i) m = fmaxf(m, fabsf(__half2float(w[(size_t)i * out + o])));
+  sw[o] = m > 0.f ? m / 448.f : 1.f;
 }
-// x8 = x * 448 / amax (saturating); deq = amax / 448, the scale cuBLASLt multiplies back
-__global__ void quantHK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8, size_t n, const unsigned* __restrict__ amax,
-                        float* __restrict__ deq) {
-  const float a = __uint_as_float(*amax), s = a > 0.f ? 448.f / a : 1.f;
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i == 0) *deq = 1.f / s;
-  if (i < n) x8[i] = __nv_fp8_e4m3(__half2float(x[i]) * s);
-}
-// a weight [in][out] (f16) -> e4m3 [out][in], scaled the same way
-__global__ void quantTHK(const half* __restrict__ w, __nv_fp8_e4m3* __restrict__ w8, int in, int out, const unsigned* __restrict__ amax,
-                         float* __restrict__ deq) {
+// w8[o][i] = e4m3(w[i][o] / sw[o]), a 32 x 32 tile transposed through shared memory
+__global__ void towerQuantTK(const half* __restrict__ w, const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8,
+                             int in, int out) {
   __shared__ float tile[32][33];
-  const float a = __uint_as_float(*amax), s = a > 0.f ? 448.f / a : 1.f;
   int o0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
   for (int y = threadIdx.y; y < 32; y += 8) {
     int i = i0 + y, o = o0 + threadIdx.x;
@@ -257,36 +239,106 @@ __global__ void quantTHK(const half* __restrict__ w, __nv_fp8_e4m3* __restrict__
   __syncthreads();
   for (int y = threadIdx.y; y < 32; y += 8) {
     int o = o0 + y, i = i0 + threadIdx.x;
-    if (o < out && i < in) w8[(size_t)o * in + i] = __nv_fp8_e4m3(tile[threadIdx.x][y] * s);
+    if (o < out && i < in) w8[(size_t)o * in + i] = __nv_fp8_e4m3(tile[threadIdx.x][y] / sw[o]);
   }
-  if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0) *deq = 1.f / s;
 }
-struct TowerW8 { const __nv_fp8_e4m3* w; const float* deq; };
-inline TowerW8 towerW8(const std::string& w, int in, int out) {
+// x8[r][:] = e4m3(x[r][:] / sx[r]), sx[r] = max|x[r][:]| / 448: a block a row
+__global__ void __launch_bounds__(256) towerQuantXK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8,
+                                                    float* __restrict__ sx, int in) {
+  __shared__ float red[8];
+  const half* xr = x + (size_t)blockIdx.x * in;
+  float m = 0.f;
+  for (int i = threadIdx.x; i < in; i += 256) m = fmaxf(m, fabsf(__half2float(xr[i])));
+  for (int k = 16; k; k >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, k));
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+  __syncthreads();
+  m = red[0];
+  #pragma unroll
+  for (int k = 1; k < 8; ++k) m = fmaxf(m, red[k]);
+  const float s = m > 0.f ? m / 448.f : 1.f, inv = 1.f / s;
+  if (threadIdx.x == 0) sx[blockIdx.x] = s;
+  __nv_fp8_e4m3* yr = x8 + (size_t)blockIdx.x * in;
+  for (int i = threadIdx.x; i < in; i += 256) yr[i] = __nv_fp8_e4m3(__half2float(xr[i]) * inv);
+}
+// Y[r][o] = beta Y[r][o] + alpha sx[r] sw[o] D[r][o]
+__global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict__ Y, const float* __restrict__ sx,
+                                  const float* __restrict__ sw, size_t rows, int out, float alpha, float beta) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((out & 3) == 0) {
+    const int o4 = out >> 2;
+    if (t >= rows * o4) return;
+    const size_t r = t / o4; const int o = (int)(t - r * o4) * 4;
+    const float4 d = reinterpret_cast<const float4*>(D)[t];
+    const float4 w = *reinterpret_cast<const float4*>(sw + o);
+    const float a = alpha * sx[r];
+    float4 y = make_float4(a * w.x * d.x, a * w.y * d.y, a * w.z * d.z, a * w.w * d.w);
+    if (beta != 0.f) { const float4 p = reinterpret_cast<const float4*>(Y)[t];
+      y.x += beta * p.x; y.y += beta * p.y; y.z += beta * p.z; y.w += beta * p.w; }
+    reinterpret_cast<float4*>(Y)[t] = y;
+    return;
+  }
+  if (t >= rows * (size_t)out) return;
+  const size_t r = t / out; const int o = (int)(t - r * out);
+  const float y = alpha * sx[r] * sw[o] * D[t];
+  Y[t] = beta != 0.f ? beta * Y[t] + y : y;
+}
+struct TowerW8 { const __nv_fp8_e4m3* w; const float* sw; };
+inline std::vector<void*> TOWER_W8_MEM;           // (the copies' own allocations, freed when the model is forgotten)
+inline std::map<std::string, TowerW8>& towerW8Cache() {
   static std::map<std::string, TowerW8> cache;
-  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  static const bool hook = (FORGET_HOOKS.push_back([] {
+    for (void* p : TOWER_W8_MEM) CK(cudaFree(p));
+    TOWER_W8_MEM.clear(); cache.clear(); TOWER_FP8 = -1;
+  }), true);
   (void)hook;
+  return cache;
+}
+// one matrix's e4m3 copy, from the form the tower holds it in (kept until the model is forgotten)
+inline TowerW8 towerW8(const std::string& w, int in, int out) {
+  auto& cache = towerW8Cache();
   auto it = cache.find(w);
   if (it != cache.end()) return it->second;
-  const half* wh = Wh(towerKey(w));
-  __nv_fp8_e4m3* w8 = wpool<__nv_fp8_e4m3>((size_t)in * out);
-  float* deq = wpool<float>(1);
-  unsigned* am = scratch<unsigned>("esmc.w8amax", 1);
-  CK(cudaMemsetAsync(am, 0, 4, STREAM));
-  absMaxHK<<<1024, 256, 0, STREAM>>>(wh, (size_t)in * out, am);
-  quantTHK<<<dim3((out + 31) / 32, (in + 31) / 32), dim3(32, 8), 0, STREAM>>>(wh, w8, in, out, am, deq);
-  return cache[w] = TowerW8{w8, deq};
+  __nv_fp8_e4m3* w8; float* sw;
+  CK(devMalloc(&w8, (size_t)in * out)); TOWER_W8_MEM.push_back(w8);
+  CK(devMalloc(&sw, (size_t)out * sizeof(float))); TOWER_W8_MEM.push_back(sw);
+  {
+    const half* w16;
+    if (const std::string k = towerKey(w); M.isResident(k)) {   // [in, out] codes, a float32 scale a column
+      ResidentInt8 r = M.residentInt8(k);
+      if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+        fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
+      }
+      __half* e = scratch<__half>("tower.w16", r.elements);
+      const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+      expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, e, out, g);
+      w16 = e;
+    } else w16 = Wh(towerKey(w));                        // the f16 mirror, [in, out]
+    towerColAmaxK<<<(unsigned)((out + 255) / 256), 256, 0, STREAM>>>(w16, sw, in, out);
+    towerQuantTK<<<dim3((out + 31) / 32, (in + 31) / 32), dim3(32, 8), 0, STREAM>>>(w16, sw, w8, in, out);
+  }
+  return cache[w] = TowerW8{w8, sw};
+}
+// whether this model's tower runs in e4m3: once a model, for every layer - where the card has room for every copy
+inline bool towerFp8Decide(int layers, int C, int ffn) {
+  towerW8Cache();
+  if (TOWER_FP8 < 0) {
+    const size_t bytes = (size_t)layers * ((size_t)C * (4 * (size_t)C + 3 * (size_t)ffn) + 4 * (6 * (size_t)C + 2 * (size_t)ffn));
+    // an int8-resident tower (ESM-C 6B's blob, an export's codes): e4m3 on every FP8 card, in place of expanding each
+    // matrix to f16 before every GEMM (22 ms of a 750-residue fold on a GH200) - one 8-bit form for another, crystal RMSDs
+    // unchanged. An f16 mirror (600M, 300M): where the port's FP8 forms run (fp8Tensor) - on a GH200 e4m3 moved 600M's
+    // pLDDT 1.5-1.9 on two gate cases for no time, its GEMMs being a sliver of the fold
+    const bool int8 = towerResident("blocks/0/qkv/weights");
+    TOWER_FP8 = towerFp8Possible() && (int8 || fp8Tensor()) && (C & 15) == 0 && (ffn & 15) == 0 && roomFor(bytes) ? 1 : 0;
+  }
+  return TOWER_FP8 == 1;
 }
 // Y [rows][out] (f32) = alpha * X [rows][in] W [in][out] + beta * Y, through e4m3
 inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta, float alpha) {
   TowerW8 W8 = towerW8(w, in, out);
   __nv_fp8_e4m3* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", rows * in);
-  unsigned* am = scratch<unsigned>("esmc.x8amax", 1);
-  float* deqX = scratch<float>("esmc.x8deq", 1);
-  CK(cudaMemsetAsync(am, 0, 4, STREAM));
-  size_t n = rows * in;
-  absMaxHK<<<(unsigned)std::min<size_t>(1024, (n + 255) / 256), 256, 0, STREAM>>>(xh, n, am);
-  quantHK<<<blocks(n), 256, 0, STREAM>>>(xh, x8, n, am, deqX);
+  float* sx = scratch<float>("esmc.x8scale", rows);
+  float* D = scratch<float>("esmc.fp8out", rows * out);
+  towerQuantXK<<<(unsigned)rows, 256, 0, STREAM>>>(xh, x8, sx, in);
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; size_t ws; };
   static cublasLtHandle_t lt = nullptr;
   if (!lt) CB(cublasLtCreate(&lt));
@@ -311,27 +363,18 @@ inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t 
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for the tower's %zu x %d x %d\n", rows, in, out); exit(1); }
+    if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for the tower's %zu x %d x %d\n", rows, in, out); lfExit(1); }
     it = plans.emplace(key, pl).first;
   }
   Plan& pl = it->second;
-  CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &W8.deq, sizeof W8.deq));
-  CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &deqX, sizeof deqX));
+  const float one = 1.f, zero = 0.f;
   void* ws = pl.ws ? scratch<unsigned char>("esmc.fp8ws", pl.ws) : nullptr;
-  CB(cublasLtMatmul(lt, pl.op, &alpha, W8.w, pl.a, x8, pl.b, &beta, Y, pl.c, Y, pl.c, &pl.algo, ws, pl.ws, STREAM));
+  CB(cublasLtMatmul(lt, pl.op, &one, W8.w, pl.a, x8, pl.b, &zero, D, pl.c, D, pl.c, &pl.algo, ws, pl.ws, STREAM));
+  towerFp8EpilogueK<<<blocks((out & 3) == 0 ? rows * (size_t)(out >> 2) : rows * out), 256, 0, STREAM>>>(D, Y, sx, W8.sw, rows, out, alpha, beta);
 }
 inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
                          float alpha = 1.f) {
-  if (M.isResident("c/" + w + "T")) {
-    ResidentInt8 r = M.residentInt8("c/" + w + "T");
-    if (r.scales32) { fprintf(stderr, "c/%sT: the resident ESM-C tower reads int8 codes, a scale a row\n", w.c_str()); exit(1); }
-    if (r.elements != (size_t)in * out || r.block != in) { fprintf(stderr, "c/%sT is not [%d, %d] a row a scale\n", w.c_str(), out, in); exit(1); }
-    __half* w16 = scratch<__half>("tower.w16", r.elements);
-    expandRowsInt8K<<<dim3((unsigned)((in + 255) / 256), (unsigned)out), 256, 0, STREAM>>>(r.codes, r.scales, w16, in);
-    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, in, xh, CUDA_R_16F, in, &beta,
-                    Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    return;
-  }
+  if (TOWER_FP8 == 1) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
   if (const std::string k = towerKey(w); M.isResident(k)) {
     ResidentInt8 r = M.residentInt8(k);
     if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
@@ -344,11 +387,18 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;
   }
-  if (FAST && fp8Tensor() && (in & 15) == 0 && (out & 15) == 0) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
   gemmHPre(xh, Wh(towerKey(w)), Y, rows, in, out, beta, alpha);
 }
 inline void towerGemm(const float* X, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
-                      float alpha = 1.f) {
+                      float alpha = 1.f, bool bf16 = false) {
+  if (bf16) {
+    size_t n = rows * in;
+    auto* xb = scratch<__nv_bfloat16>("tower.xbf", n);
+    size_t threads = !(n & 3) && !((uintptr_t)X & 15) && !((uintptr_t)xb & 7) ? n / 4 : n;
+    toBf16WK<<<blocks(threads), 256, 0, STREAM>>>(X, xb, n);
+    linear(xb, Y, rows, in, out, towerKey(w), false, beta, alpha);
+    return;
+  }
   if (towerResident(w)) {
     __half* xh = scratch<__half>("gemmh.x", rows * in);
     toHalfK<<<blocks(rows * in), 256, 0, STREAM>>>(X, xh, rows * in);
@@ -379,7 +429,7 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
   row[3 * C + c] = __float2half(65504.f);
 }
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
-                      bool preAttnNorm = false) {
+                      bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
   bool useHalf = FAST || towerResident(B + "qkv/weights");
@@ -391,7 +441,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   } else {
     float* xn = scratch<float>("esmc.xn", R * C);
     if (!preAttnNorm) layerNorm<float>(x, xn, R, C, Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
-    towerGemm(xn, B + "qkv/weights", qkv, R, C, 3 * C);
+    towerGemm(xn, B + "qkv/weights", qkv, R, C, 3 * C, 0.f, 1.f, bf16);
   }
   float* q = scratch<float>("esmc.q", R * C); float* k = scratch<float>("esmc.k", R * C);
   const float* qScale = Cw(B + "q_norm/scale");
@@ -418,10 +468,17 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   if (flashHere) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
     if (!packedQkvg) esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
-    half* zeroBias = scratch<half>("esmc.zerobias", R + 256);
-    CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
     half* ctxh = scratch<half>("esmc.ctxh", R * C);
-    flashGrid<half>(qkvg, zeroBias, 0, nullptr, ctxh, (int)R, e.heads, 64, 0, 1, false, 0.125f);
+    // flashGrid2R's 64-wide form with no bias tile (NB) where cp.async staging fits: one chain's [R x R] attention a head,
+    // 64 queries a block. flashGrid's general kernel (a zero bias row read every key tile) took 14.0 ms of a 750-residue
+    // fold's ESM-C 6B on a GH200 (80 layers, 40 heads) against cuDNN's 2.5 in biohub's esm
+    if (!flashRegStaged() && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
+      flashGrid2RRun<64, 4, 48, 1, 1, true>(qkvg, nullptr, 0, ctxh, (int)R, e.heads, 1, 0.125f, nullptr);
+    } else {
+      half* zeroBias = scratch<half>("esmc.zerobias", R + 256);
+      CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
+      flashGrid<half>(qkvg, zeroBias, 0, nullptr, ctxh, (int)R, e.heads, 64, 0, 1, false, 0.125f);
+    }
     towerGemmPre(ctxh, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);
   } else {
   float* ctx = scratch<float>("esmc.ctx", R * C);
@@ -442,8 +499,9 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
                                    (int)R, (long long)R * R, &zero, ctx + h0 * 64, C, 64, g));
     }
   }
-  towerGemm(ctx, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);   // x + f(x) / sqrt(layers / 36)
+  towerGemm(ctx, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale, bf16);   // x + f(x) / sqrt(layers / 36)
   }
+  if (afterAttention) afterAttention(x);
   float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
   if (useHalf) {
     half* xnh = scratch<half>("esmc.xnh", R * C);
@@ -456,19 +514,21 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     float* xn = scratch<float>("esmc.xn", R * C);
     float* g = scratch<float>("esmc.g", R * e.ffn);
     layerNorm<float>(x, xn, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
-    towerGemm(xn, B + "fc1/weights", h, R, C, 2 * e.ffn);
+    towerGemm(xn, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, bf16);
     swigluK<float><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, g, R, e.ffn);
-    towerGemm(g, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale);
+    towerGemm(g, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale, bf16);
   }
 }
 
 // the tower over ids [rows] (seq: each row's chain, attention stays within one): every hidden state handed to
-// onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm
+// onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm. lastState
+// below layers stops the tower once that state is handed over (cf-plm --layer: no block past it is run)
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
-                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr) {
+                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
+                      int lastState = -1, bool singleChain = false) {
   size_t R = e.rows; int C = e.model;
-  ESMC_ONE_CHAIN = false;
-  {
+  ESMC_ONE_CHAIN = singleChain;
+  if (!singleChain) {
     cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
     if (capturing == cudaStreamCaptureStatusNone && R > 0) {
       std::vector<int> h(R);
@@ -480,6 +540,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   float* x = scratch<float>("esmc.x", R * C);
   embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
   bool useHalf = FAST || towerResident("blocks/0/qkv/weights");
+  towerFp8Decide(e.layers, C, e.ffn);
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
   esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
   float* last = scratch<float>("esmc.last", R * C);
@@ -497,6 +558,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
       }
     }
     onState(l, x);
+    if (l == lastState) return;
     esmcBlock(e, x, seq, l, cosSin, shimXn != nullptr);
   }
   layerNorm(x, last, R, C, W(towerKey("final_norm/scale")), nullptr);

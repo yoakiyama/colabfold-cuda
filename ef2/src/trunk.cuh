@@ -10,6 +10,7 @@
 // the transition's widening is [gate | value].
 #pragma once
 #include "fused256.cuh"
+#include <functional>
 
 // relative position bins (residue 66, token 66, same entity 1, chain 6 = 139), one-hot rows summed;
 // computed where it is read (z_init, the diffusion's conditioning, the confidence head), never stored
@@ -208,11 +209,19 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
+#include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
 template <class TA, class TP>
 inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp) {
   int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
-  half* t2 = scratch<half>("ftri.t2", plane * C);
+  // the Hopper path's planes padded to 16 tokens: cuBLAS's contraction is up to 5% faster on rows of a multiple of 32 bytes (a GH200 at
+  // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
+  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
+    if (C == tri90::CZ && tri90::use(L) && !fp8Tensor()) { Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp; }
+  }
+  // (the Hopper path on a bf16 pair computes the output gate in its output kernel: no t2)
+  const bool hopGated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && C == tri90::CZ && tri90::use(L) && PAIR16 && !fp8Tensor();
+  half* t2 = hopGated ? nullptr : scratch<half>("ftri.t2", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // FP8 operands where the card has FP8 tensor instructions (fp8Tensor): both directions in the outgoing layout - the
     // incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3 GEMM into the bf16 product
@@ -242,11 +251,37 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       return;
     }
   }
-  TA* a = scratch<TA>("ftri.a", plane * C); TA* b = scratch<TA>("ftri.b", plane * C);
-  triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
+  TA *a, *b;
+  bool done = false, transposed = false;
+  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
+    // an H100/H200 from 256 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
+    if (C == tri90::CZ && tri90::use(L)) {
+      a = scratch<TA>("ftri.ab90", 2 * plane * C); b = a + plane * C;
+      // (a bf16 pair: the gate in the output kernel, no t2 - and on padded planes the incoming direction read transposed, so both directions
+      //  contract in cuBLAS's faster form: 3,000 tokens at 1,410 MHz 2,406 -> 2,367 ms of incoming contractions)
+      transposed = PAIR16 && Lp != L && !outgoing;
+      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, PAIR16 ? nullptr : t2, L, Lp, transposed);
+      done = true;
+    }
+  }
+  if (!done) {
+    a = scratch<TA>("ftri.a", plane * C); b = scratch<TA>("ftri.b", plane * C);
+    triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
+  }
   TP* prod = scratch<TP>("ftri.prod", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16>) {   // af3's contraction, a cached plan at every size
-    triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod, true);
+    // (our incoming product is P[i][j] = sum_k b[k][i] a[k][j]: on transposed planes that is the outgoing form with a and b exchanged)
+    if (done && Lp != L) {
+      // the Hopper path's padded planes: the product over the tokens alone (m = n = k = L to 8: cuBLAS's Hopper kernels want 8-element
+      // multiples; the rows still Lp apart, so aligned) - the padded rows and columns of the product are left as they were, and the output
+      // kernel reads them for tokens it does not store. 3,000 tokens at 1,410 MHz: 4,747 -> 4,709 ms of a fold's contractions
+      const TA *A = transposed ? b : a, *B = transposed ? a : b;
+      const int Le = (L + 7) / 8 * 8;
+      if (outgoing || transposed) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Le, Le, Le, 1.f, B, Lp, plane, A, Lp, plane, prod, Lp, plane, C);
+      else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, Le, Le, Le, 1.f, A, Lp, plane, B, Lp, plane, prod, Lp, plane, C);
+    } else {
+      triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod, true);
+    }
   } else {
   const float one = 1.f, zero = 0.f;
   if (outgoing)
@@ -255,6 +290,13 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   else
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, ta, Lp, plane, b, ta, Lp,
                                   plane, &zero, prod, tp, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
+  if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
+    if (done) {
+      if (PAIR16) tri90::triOutGated(prod, pair, L, Lp, Tn);
+      else tri90::triOut(prod, t2, pair, L, Lp, Tn);
+      return;
+    }
   }
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
 }
@@ -281,6 +323,8 @@ __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ p
 }
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
+  if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn); return; }
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
   // has the room: fewer, larger down-projection GEMMs, which cuBLAS runs on a faster kernel past ~100k rows. The
   // trunk at 988 tokens 2556 -> 2485 ms (-2.8%), at 494 601 -> 598, at 261 194 -> 193, byte-identical on all three
@@ -438,6 +482,17 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     for (size_t r0 = 0; r0 < P; r0 += chunk) {
       size_t r = std::min(chunk, P - r0);
       B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+      // a small pair, every 64-row block an SM to itself (to 83 tokens): the kernel in two warp sets (transitionUpSK,
+      // af3's fused256.cuh) - the trunk at 68 / 80 tokens 25.2 -> 22.9, 26.0 -> 24.7 ms. (Four sets 22.8 / 24.7; 128-row
+      // blocks of two sets at 96 / 112 tokens 34.2 / 37.7 against 34.4 / 36.8.)
+      static const int smsU = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+      const size_t smemU = transitionUpSSmem<256, 4, 2>();
+      if (smallSetsCard() && (I % 32) == 0 && (r + 63) / 64 <= (size_t)smsU && fitsSmem(smemU)) {
+        static bool attrU = false;
+        if (!attrU) { smemAttr((transitionUpSK<256, 4, 2, B16, B16>), (int)smemU); attrU = true; }
+        transitionUpSK<256, 4, 2, B16, B16><<<(unsigned)((r + 63) / 64), 256, smemU, STREAM>>>(
+          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
+      } else
       transitionUpK<256, WU, 32, 1, B16, B16><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
         reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
       const __nv_bfloat16* w2 = Wbf("f/" + Tn + "transition2");
@@ -578,9 +633,13 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // to spare (the transitions already go a chunk of rows at a time)
   if (FAST && shortPair((size_t)L * L, C)) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
-    if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
+    // (Hopper's kernels on a bf16 pair hold the a/b planes and the product alone - three plane-sized bf16 buffers, on planes padded to 16)
+    const bool hop = C == tri90::CZ && tri90::use(L) && PAIR16 && bf16Mma() && !fp8Tensor();
+    const size_t plane16 = (size_t)((L + 15) / 16 * 16) * ((L + 15) / 16 * 16);
+    if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.prod" })
+            : !roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
-      if (C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() &&
+      if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
           (bf16Mma() || PAIR16)) {      // (a T4: the fused blocks where its pair is 16-bit - ef2.cu, EF2_Z16)
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
@@ -588,7 +647,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
         triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
       }
-      if (C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) transition256(pair, (size_t)L * L, C, B + "pairTransition/");
+      if (C == 256 && L >= fused256MinTokens() && fused256Fits()) transition256(pair, (size_t)L * L, C, B + "pairTransition/");
       else transitionFast(pair, (size_t)L * L, C, B + "pairTransition/");
       return;
     }
@@ -596,7 +655,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // the fused kernels' 64-128-pair tiles leave a small pair track's device idle: measured, warm, trunk of
   // 4 passes - 68 tokens 43.2 ms unfused against 52.7 fused; 92: 71.5 / 58.3; 195: 201 / 190;
   // 261: 368 / 320; 476: 1131 / 953
-  if (FAST && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) {
+  if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits()) {
     triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
     triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
     transition256(pair, (size_t)L * L, C, B + "pairTransition/");
@@ -765,9 +824,22 @@ __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restri
   }
   if (i < n) y[i] += __bfloat162float(x[i]);
 }
+// Whether the room takes the f32 pair `times` over (shortPair's own measure of the room, at another multiple)
+inline bool pairFitsTimes(size_t pairs, int C, double times) {
+  const double was = SHORT_PAIR_TIMES;
+  SHORT_PAIR_TIMES = times;
+  const bool short_ = shortPair(pairs, C);
+  SHORT_PAIR_TIMES = was;
+  return !short_;
+}
+// The trunk's pair held bf16. On Hopper (its pair-stack kernels: triin90.cuh, pair90.cuh) by the bf16 trunk's own footprint, 6x the f32
+// pair (5.5-6.2x measured beside the weights at 3,000-3,500 tokens; 8x sent a warm server's 3,000-token job, and every 3,500-token one, down the f32 paths): measured on a GH200 with the pair f32 and bf16 alike, 45.2 GB at 2,500 tokens and 61.3 at 3,000 (6.7x a 9.2 GB pair, weights
+// included - the f32 pair is held either way), where the 18x of the short-of-room paths (ef2.cu) kept 2,500 tokens and up f32 and off
+// those kernels: the trunk 9.54 -> 8.24 s at 2,500, 14.43 -> 12.48 s at 3,000, pLDDT 24.75 / 24.74, 25.54 / 25.52 (2026-12-06)
 inline bool ef2Pair16(int L, int C) {
-  return FAST && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Big() && bf16Mma() &&
-         !shortPair((size_t)L * L, C);
+  if (!(FAST && C == 256 && L >= fused256MinTokens() && fused256Big() && bf16Mma())) return false;
+  static const bool hopper = hopperKernels();
+  return hopper ? pairFitsTimes((size_t)L * L, C, 6) : !shortPair((size_t)L * L, C);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
                         bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {
@@ -788,22 +860,30 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }
 
+// the language model's per-pass dropout: biohub's own ESMFold2Processor.fold (esm 3.4.1 and 3.5.0) sets lm_dropout 0.3
+// on every released model (processor.py _lm_dropout_context: lm_encoder.lm_dropout, a fresh mask each pass) over the
+// checkpoints' 0.25 (meta/lmDropout), which only a bare model.forward reads. This port folds as fold() does (2026-12-03)
+constexpr float EF2_FOLD_LM_DROPOUT = 0.3f;
+// a pass's own z_init where the full ESMFold2's MSA encoder draws a fresh subsample every pass (ef2.cu sets it when
+// the alignment is deeper than msaMaxDepth): (re)builds z_init into its argument and encodes that pass's rows over it
+static std::function<void(float*, int)> EF2_PASS_MSA;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
-                         bool deterministic = false) {
+                         bool deterministic = false, float lmDropout = EF2_FOLD_LM_DROPOUT) {
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)
+  tri90::ONES_MASK = mask;                                 // (the Hopper input kernel then reads no mask: times 1 is exact)
   if (parcaeRecycle()) {
     // the released models (ESMFold2, ESMFold2-Fast): z starts as noise; each pass refines a dropped-out copy of
     // the language model's pair through its own pair-only blocks, injects z_init plus that, LayerNorm'd and
     // projected, into a per-channel decay of z, and runs the trunk; after the last pass the readout and the
     // coda (biohub's modeling_esmfold2.py _run_one_loop and forward)
-    if (!zInitP || (!lmZ && !lmHost)) { fprintf(stderr, "the parcae recycle needs z_init and the language model's pair whole\n"); exit(1); }
+    if (!zInitP || (!lmZ && !lmHost)) { fprintf(stderr, "the parcae recycle needs z_init and the language model's pair whole\n"); lfExit(1); }
     // deterministic: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from zeros),
     // and with its LM_PAIR_DROPOUT set to 0 a fold the two can compare tensor for tensor
-    const float p = deterministic ? 0.f : (float)M.meta("meta/lmDropout");
+    const float p = deterministic ? 0.f : lmDropout;
     const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
               codaBlocks = (int)M.meta("meta/codaBlocks");
     if (deterministic) CK(cudaMemsetAsync(z, 0, P * C * 4, STREAM));
@@ -823,6 +903,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
     float* xn = scratch<float>("trunk.xn", chunk * C); float* y = scratch<float>("trunk.y", chunk * C);
     for (int loop = 0; loop < loops; ++loop) {
+      if (loop > 0 && EF2_PASS_MSA) EF2_PASS_MSA(const_cast<float*>(zInitP), loop);   // (pass 0's: before the trunk)
       if (p16Lm) {
         size_t n = P * C;
         if (p > 0.f) dropoutK<__nv_bfloat16><<<blocks(n), 256, 0, STREAM>>>(lmZ, lmBuf16, n, p, seed, 1000 + loop);
@@ -835,7 +916,13 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         } else if (p > 0.f) dropoutK<<<blocks(P * C), 256, 0, STREAM>>>(lmZ, inject, P * C, p, seed, 1000 + loop);
         else CK(cudaMemcpyAsync(inject, lmZ, P * C * 4, cudaMemcpyDeviceToDevice, STREAM));
         trunkBlocks(inject, mask, T, C, "lmEncoder/blocks", 0, lmBlocks);
+        if (check) {                       // (the released model's seams: ef2/oracle_full.py, biohub's model.py)
+          const std::string k = "o/loop" + std::to_string(loop);
+          checkOracle(("pass " + std::to_string(loop) + " lm encoder").c_str(), inject, P * C, k + "/lmenc");
+          checkOracle(("pass " + std::to_string(loop) + " msa encoder").c_str(), zInitP, P * C, k + "/msa");
+        }
         addK<<<blocks(P * C), 256, 0, STREAM>>>(inject, zInitP, P * C);
+        if (check) checkOracle(("pass " + std::to_string(loop) + " inject").c_str(), inject, P * C, "o/loop" + std::to_string(loop) + "/inject");
       }
       for (size_t r0 = 0; r0 < P; r0 += chunk) {
         size_t r = std::min(chunk, P - r0);
@@ -857,7 +944,9 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
           decayUpdateK<<<blocks((C & 3) == 0 ? (rc >> 2) : rc), 256, 0, STREAM>>>(
               z + r0 * C, y, F("recycle/decay"), r, C, (p16 && blocksN > 0) ? p16Buf + r0 * C : nullptr);
       }
+      if (check) checkOracle(("pass " + std::to_string(loop) + " trunk in").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/in");
       trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, p16 && blocksN > 0, !zLoop || loop == loops - 1);
+      if (check) checkOracle(("pass " + std::to_string(loop) + " trunk out").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/out");
     }
     const bool p16Coda = p16 && codaBlocks > 0;
     for (size_t r0 = 0; r0 < P; r0 += chunk) {          // the readout, a chunk of rows at a time, in place
@@ -898,7 +987,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         gemm(xn, F("recycle/projection"), z + r0 * C, r, C, C);
       }
     }
-    if (zInitP && EF2_Z16) { fprintf(stderr, "a bf16 trunk pair takes the streamed z_init\n"); exit(1); }
+    if (zInitP && EF2_Z16) { fprintf(stderr, "a bf16 trunk pair takes the streamed z_init\n"); lfExit(1); }
     if (zInitP) addK<<<blocks(P * C), 256, 0, STREAM>>>(z, zInitP, P * C);
     else zInitAddStreamed(z, T, C);
     if (check) checkOracle(("trunk pass " + std::to_string(loop) + " in").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/in");

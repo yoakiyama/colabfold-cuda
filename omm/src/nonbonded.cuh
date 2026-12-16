@@ -39,7 +39,7 @@ namespace omm {
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
 constexpr int PBINS = 256;   // the momentum's bins (integrate.cuh)
-struct StepStart { int* clear; unsigned long long* step; double* Ptot; int* work = nullptr; double* Pbins = nullptr; int* work2 = nullptr; };   // the step's bookkeeping, done by thread 0 (clear:
+struct StepStart { int* clear; unsigned long long* step; double* Ptot; int* work = nullptr; double* Pbins = nullptr; int* work2 = nullptr; int cmFreq = 1; };   // the step's bookkeeping, done by thread 0 (clear:
                                                                               // the relist flag and the overflow count)
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
                             float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
@@ -55,6 +55,8 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
         if ((threadIdx.x & 31) == 0) { sh[threadIdx.x >> 5][0] = b.x; sh[threadIdx.x >> 5][1] = b.y; sh[threadIdx.x >> 5][2] = b.z; }
         __syncthreads();
         if (threadIdx.x == 0) for (int k = 0; k < 3; k++) { double t = 0; for (int w = 0; w < 8; w++) t += sh[w][k]; ss.Ptot[k] = t; }
+        // (cmFreq: the momentum is removed on the steps whose count divides by it alone - OpenMM's CMMotionRemover's frequency)
+        if (threadIdx.x == 0 && ss.cmFreq > 1 && ss.step && (*ss.step - 1) % ss.cmFreq != 0) ss.Ptot[0] = ss.Ptot[1] = ss.Ptot[2] = 0;
     }
     if (s < n && f) f[s] = make_float4(0.f, 0.f, 0.f, 0.f);
     if (s < ngrid && grid) grid[s] = 0.f;
@@ -140,16 +142,48 @@ struct NonbondedParams {
 // LJPME's dispersion mesh: E = -1/2 sum_ij c_i c_j sum_images g(beta r)/r^6 in reciprocal space is
 // 1/2 sum_k G6 |B|^2 with G6 = -(pi^3/2 beta^3 / V) f(|k| / 2 beta) / (W_x W_y W_z)^2, f(b) = ((1 - 2 b^2) e^-b^2 +
 // 2 b^3 sqrt(pi) erfc(b)) / 3 - k = 0 included (f = 1/3: OpenMM's -pi^3/2 beta^3 / 6V (sum c)^2)
+// a box held on the device (B: the diagonal a_x, b_y, c_z, then the off-diagonal b_x, c_x, c_y - a barostat's move
+// inside a graph, where the host's values are the capture's): its fractional transform and inverse volume
+__device__ __forceinline__ void boxTransform(const double* B, double& M00, double& M10, double& M11, double& M20, double& M21, double& M22, double& invV) {
+    M00 = 1 / B[0]; M11 = 1 / B[1]; M22 = 1 / B[2];
+    M10 = -B[3] / (B[0] * B[1]); M20 = (B[3] * B[5] - B[1] * B[4]) / (B[0] * B[1] * B[2]); M21 = -B[5] / (B[1] * B[2]);
+    invV = 1 / (B[0] * B[1] * B[2]);
+}
+// a rectangular box's influence function is even in each mesh frequency (|k| and the window's transform are): a quarter
+// of the wavevectors computed - x and y up to half their counts - and each written to its mirrors (a barostat's trial
+// box asks for the function every move: 43 us of DHFR's)
+template <class T> __device__ __forceinline__ void influenceMirror(T* G, T g, int x, int y, int z, int nx, int ny, int nh) {
+    const int mx = (nx - x) % nx, my = (ny - y) % ny;
+    if (mx != x) G[((size_t)mx * ny + y) * nh + z] = g;
+    if (my != y) G[((size_t)x * ny + my) * nh + z] = g;
+    if (mx != x && my != y) G[((size_t)mx * ny + my) * nh + z] = g;
+}
+// ...and the constants that follow a box, written where the kernels read them (setBox's, on the device: the symbols'
+// addresses - a later kernel of the same graph reads what this one wrote)
+__global__ void boxConsts(const double* B, PairConsts* pc, PairConstsD* pcd, MeshConsts* mc, MeshConstsD* mcd, int ncx, int ncy, int n0, int n1, int n2) {
+    double M00, M10, M11, M20, M21, M22, invV; boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
+    for (int k = 0; k < 3; k++) { pc->L[k] = (float)B[k]; pc->invL[k] = (float)(1 / B[k]); }
+    pc->colw[0] = (float)(B[0] / ncx); pc->colw[1] = (float)(B[1] / ncy);
+    pc->bx = (float)B[3]; pc->cx = (float)B[4]; pc->cy = (float)B[5]; pc->tric = B[3] != 0 || B[4] != 0 || B[5] != 0;
+    pc->m10 = (float)M10; pc->m20 = (float)M20; pc->m21 = (float)M21;
+    pc->gfx = (float)sqrt(M00 * M00 + M10 * M10 + M20 * M20); pc->gfy = (float)sqrt(M11 * M11 + M21 * M21);
+    if (pcd) { for (int k = 0; k < 3; k++) { pcd->L[k] = B[k]; pcd->invL[k] = 1 / B[k]; } pcd->bx = B[3]; pcd->cx = B[4]; pcd->cy = B[5]; }
+    if (mc) { mc->tm[0] = (float)(n0 * M00); mc->tm[1] = (float)(n0 * M10); mc->tm[2] = (float)(n1 * M11); mc->tm[3] = (float)(n0 * M20); mc->tm[4] = (float)(n1 * M21); mc->tm[5] = (float)(n2 * M22); }
+    if (mcd) { mcd->tm[0] = n0 * M00; mcd->tm[1] = n0 * M10; mcd->tm[2] = n1 * M11; mcd->tm[3] = n0 * M20; mcd->tm[4] = n1 * M21; mcd->tm[5] = n2 * M22; }
+}
 template <class T>
 __global__ void influence6(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double beta, double invV,
-                           const double* w1, T* G) {
+                           const double* w1, T* G, const double* B = nullptr) {
     const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
+    if (B) boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
+    const bool rect = M10 == 0 && M20 == 0 && M21 == 0; if (rect && (x > nx / 2 || y > ny / 2)) return;   // (influenceMirror)
     const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
     const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * z, k = 2 * M_PI * sqrt(kx * kx + ky * ky + kz * kz);
     const double b = k / (2 * beta), f = ((1 - 2 * b * b) * exp(-b * b) + 2 * b * b * b * sqrt(M_PI) * erfc(b)) / 3;
     const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
-    G[i] = (T)(-pow(M_PI, 1.5) * beta * beta * beta * invV * f / (Wk * Wk));
+    const T g = (T)(-pow(M_PI, 1.5) * beta * beta * beta * invV * f / (Wk * Wk));
+    G[i] = g; if (rect) influenceMirror(G, g, x, y, z, nx, ny, nh);
 }
 // LJPME's direct-space term g(beta r)/r^6 (g = 1 - e^-x (1 + x + x^2/2), x = (beta r)^2) as a polynomial in u = r^2/rc^2,
 // fitted by Chebyshev interpolation in u and returned as monomials (as Prolate's psi): g/r^6 = beta^6 e^-x sum_k>=3
@@ -169,18 +203,29 @@ __global__ void slotC6(int n, const int* inv, const float* c6, float* sc6, const
     if (when && !*when) return;
     const int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) sc6[inv[a]] = c6[a];
 }
+// (INFL lanes a wavevector, each a share of the quadrature's nodes, summed across them: one thread a wavevector was a
+// chain of 48 cosines in double - 42 us on DHFR's mesh however few the wavevectors, a barostat's trial box's every move)
+constexpr int INFL = 8;
 template <class T>
 __global__ void influence(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double rc, double invV,
-                          const double* quad, int nq, const double* w1, T* G) {
-    const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
+                          const double* quad, int nq, const double* w1, T* G, const double* B = nullptr) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x, sub = t % INFL, nh = nz / 2 + 1, i = t / INFL;   // (a wavevector's lanes are in one warp: 256 a block)
+    if (B) boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
+    const bool rect = M10 == 0 && M20 == 0 && M21 == 0;
     const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
     const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * z, k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz);
-    if (k2 == 0) { G[i] = 0.f; return; }
+    // (every lane reaches the sum below: a wavevector past the mesh, or a rectangular box's mirrored one - influenceMirror -
+    // adds nothing and writes nothing)
+    const bool live = i < nx * ny * nh && !(rect && (x > nx / 2 || y > ny / 2));
     const double kr = sqrt(k2) * rc; double ch = 0;
-    for (int q = 0; q < nq; q++) ch += quad[q] * cos(kr * quad[nq + q]);
+    if (live && k2 != 0) for (int q = sub; q < nq; q += INFL) ch += quad[q] * cos(kr * quad[nq + q]);
+    for (int o = 1; o < INFL; o <<= 1) ch += __shfl_xor_sync(0xffffffffu, ch, o);
+    if (sub || !live) return;
+    if (k2 == 0) { G[i] = 0.f; return; }   // (x = y = z = 0: no mirror)
     const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
-    G[i] = (T)(138.935456 * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
+    const T g = (T)(138.935456 * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
+    G[i] = g; if (rect) influenceMirror(G, g, x, y, z, nx, ny, nh);
 }
 
 struct Nonbonded {
@@ -250,9 +295,19 @@ struct Nonbonded {
     void* tmp = nullptr; size_t tmpb = 0;
     cudaStream_t sMesh = nullptr, sExc = nullptr, sOvf = nullptr; cudaEvent_t evFork = nullptr, evMesh = nullptr, evExc = nullptr, evFlip = nullptr, evOvf = nullptr;
     std::function<void(cudaStream_t)> extra;     // more work for the exception stream (omm-md: the bonded forces)
+    std::function<void(cudaStream_t, bool)> besidePairs;   // (a caller's work forked from the pairs' stream just before the pair kernel - after the relist - and joined by afterPairs)
     // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
     // its kernels (or their early exits) overlap the mesh instead of holding it up
     std::function<void(cudaStream_t)> beforePairs;
+    std::function<void(cudaStream_t, bool)> afterPairs;
+    std::function<bool(cudaStream_t, bool)> ownPairs;   // (a caller's kernel in place of the plain float pair kernel - the same pairs and terms, with its own: true when it ran)
+    // (a caller's Lennard-Jones table by class, in the pair kernel's own pass - groupForcesT's TAB: the table, each slot's class, the classes a side; null: none)
+    const float2* ljTab = nullptr; const int* ljCls = nullptr; int ljNc = 0;   // (a caller's own pair terms over the list as the pair kernel has it: after it, on its stream; with the energy)
+    // ...or ahead of the fork, the mesh and the exceptions waiting for it (forces(), single precision): the pairs then
+    // start sooner and the mesh runs beside them. Under OpenMM (OmmForce.cu), whose bonded kernel is held until the
+    // relist is in: ApoA1 540 -> 557 ns/day, Cellulose and STMV +0.5% and +0.2%, DHFR and JAC -1%; omm-md, whose bonded
+    // terms are on the exception stream, loses by it at every size (ApoA1 587 -> 550)
+    bool relistFirst = false;
     const int* overflow = nullptr;               // a step's flags (relist, count, the overflow atoms: pairlist.cuh): set, the
                                                  // overflow atoms leave the pair kernel for overflowForces this step
     int ovCap = EXCAP;                           // ...at most this many (omm-md chooses it by timing; 0: relist at the first)
@@ -309,6 +364,7 @@ struct Nonbonded {
         std::vector<std::vector<float>> cz(ncols);
         for (int i = 0; i < n; i++) {   // (fractional, as columnKeys)
             const double x = pos[3 * i], y = pos[3 * i + 1], z = pos[3 * i + 2];
+            if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) omm::fail("omm: particle %d's position is not a number (%g %g %g)", i, x, y, z);   // (a column index from one: an illegal address)
             double f[3] = {x / box[0] + y * m10() + z * m20(), y / box[1] + z * m21(), z / box[2]};
             for (int k = 0; k < 3; k++) f[k] -= std::floor(f[k]);
             int cx = std::min(ncx - 1, (int)(f[0] * ncx)), cy = std::min(ncy - 1, (int)(f[1] * ncy));
@@ -607,7 +663,9 @@ struct Nonbonded {
     // as "the box changed shape", and a barostat run it would have stopped)
     int tileAcross(int P) const { return std::max((SPREAD_CG * nm[0] + ncx - 1) / ncx, (SPREAD_CG * nm[1] + ncy - 1) / ncy) + P + 3; }
     // b: the diagonal (a_x, b_y, c_z); o: the off-diagonal (b_x, c_x, c_y), or none - rectangular
-    void setBox(const double* b, cudaStream_t st = 0, const double* o = nullptr) {   // (on st: ordered after the work before it, no synchronisation)
+    // (deviceHas: the device's constants and influence function are this box's already - a barostat's moves inside a
+    // graph, boxConstsFrom - and only the host's mirrors follow)
+    void setBox(const double* b, cudaStream_t st = 0, const double* o = nullptr, bool deviceHas = false) {   // (on st: ordered after the work before it, no synchronisation)
         if (prm.allPairs) return;
         for (int k = 0; k < 3; k++) { box[k] = b[k]; off[k] = o ? o[k] : 0; }
         if (sorted && triclinic()) { omm::fail("omm: the sorted layout takes a rectangular box"); }
@@ -622,13 +680,13 @@ struct Nonbonded {
         hPC->bx = (float)off[0]; hPC->cx = (float)off[1]; hPC->cy = (float)off[2]; hPC->tric = triclinic();
         hPC->m10 = (float)m10(); hPC->m20 = (float)m20(); hPC->m21 = (float)m21(); hPC->gfx = (float)(1 / width(0)); hPC->gfy = (float)(1 / width(1));
         if (prm.dbl) { for (int k = 0; k < 3; k++) { hPCD->L[k] = box[k]; hPCD->invL[k] = 1 / box[k]; } hPCD->bx = off[0]; hPCD->cx = off[1]; hPCD->cy = off[2]; }
-        uploadPC(st);
-        if (!meshOn()) { eBg = 0; if (prm.dbl) uploadD(st); return; }
+        if (!deviceHas) uploadPC(st);
+        if (!meshOn()) { eBg = 0; if (prm.dbl && !deviceHas) uploadD(st); return; }
         double hk[3];
         MeshConsts& mc = *hMC;
         for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = 1; mc.inv_h[k] = 1; mc.two_over_Ph[k] = 2.0 / prm.P; }   // (mesh units)
         mc.tm[0] = nm[0] / box[0]; mc.tm[1] = nm[0] * m10(); mc.tm[2] = nm[1] / box[1]; mc.tm[3] = nm[0] * m20(); mc.tm[4] = nm[1] * m21(); mc.tm[5] = nm[2] / box[2];
-        CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
+        if (!deviceHas) CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
         if (prm.dbl) { for (int k = 0; k < 6; k++) hMCD->tm[k] = 0; hMCD->tm[0] = nm[0] / box[0]; hMCD->tm[1] = nm[0] * m10(); hMCD->tm[2] = nm[1] / box[1]; hMCD->tm[3] = nm[0] * m20(); hMCD->tm[4] = nm[1] * m21(); hMCD->tm[5] = nm[2] / box[2]; }
         const int tw = tileAcross(prm.P);
         if (!prm.dbl && tw > tileW) tileless = true;   // (the box reshaped past the tile set up for it: no tiles from here)
@@ -639,16 +697,34 @@ struct Nonbonded {
         for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.P / 2.0) * chiW[q++]);
         hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
         const double V = box[0] * box[1] * box[2];
+        eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
+        if (deviceHas) return;
         if (!prm.dbl) {
-        influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, G);
+        influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, G);
         if (prm.ljpme) influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], prm.ljBeta, 1 / V, dW1, G6);
         } else {
-        influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, GD);
+        influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, GD);
         if (prm.ljpme) influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], prm.ljBeta, 1 / V, dW1, G6D);
         uploadD(st);
         }
         CK(cudaGetLastError());
         eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
+    }
+    // the box as a device array has it (B: boxTransform's six), inside a graph: the constants, and the influence function
+    // (the host's mirrors are the capture's until setBox is called with the same box, after the graph)
+    void boxConstsFrom(const double* B, cudaStream_t st) {
+        void *pc, *pcd, *mc, *mcd; CK(cudaGetSymbolAddress(&pc, PC)); CK(cudaGetSymbolAddress(&pcd, PCD)); CK(cudaGetSymbolAddress(&mc, MC)); CK(cudaGetSymbolAddress(&mcd, MCD));
+        boxConsts<<<1, 1, 0, st>>>(B, (PairConsts*)pc, prm.dbl ? (PairConstsD*)pcd : nullptr, meshOn() ? (MeshConsts*)mc : nullptr, meshOn() && prm.dbl ? (MeshConstsD*)mcd : nullptr, ncx, ncy, nm[0], nm[1], nm[2]);
+    }
+    void influenceFrom(const double* B, cudaStream_t st) {
+        if (!meshOn()) return;
+        if (!prm.dbl) {
+            influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, rc, 0, dQuad, nquad, dW1, G, B);
+            if (prm.ljpme) influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, prm.ljBeta, 0, dW1, G6, B);
+        } else {
+            influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, rc, 0, dQuad, nquad, dW1, GD, B);
+            if (prm.ljpme) influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, prm.ljBeta, 0, dW1, G6D, B);
+        }
     }
     // what follows the charges: their sum (the neutralising background's energy, setBox) and the self energy
     void chargeTotals(const std::vector<double>& q) {
@@ -750,6 +826,8 @@ struct Nonbonded {
         const bool direct = parts & 1, mesh = (parts & 2) && meshOn();
         if (!cleared) CK(cudaMemsetAsync(fslot, 0, maxSlots * sizeof(float4), st));
         if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
+        const bool first = relistFirst && direct && beforePairs;
+        if (first) beforePairs(st);
         CK(cudaEventRecord(evFork, st));
         CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
         // the mesh
@@ -782,14 +860,16 @@ struct Nonbonded {
         // the pairs (and, without them, no relist: the next evaluation that takes them finds the same atoms past their
         // half skins, against the same references)
         if (direct) {
-        if (beforePairs) beforePairs(st);
+        if (beforePairs && !first) beforePairs(st);
         if (overflow) {
             flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj, ovWork);
             CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));
-            overflowForces<<<std::min((ovCap * 32 + 127) / 128, ovBlocks), 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslot, fallback, ovWork);
+            overflowForces<<<std::min((ovCap * 32 + 127) / 128, ovBlocks), 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslot, fallback, ovWork, ljTab, ljCls, ljNc);
             CK(cudaEventRecord(evOvf, sOvf));
         }
+        if (besidePairs) besidePairs(st, withEnergy);
         pairs(withEnergy, st);
+        if (afterPairs) afterPairs(st, withEnergy);
         if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
@@ -845,6 +925,7 @@ struct Nonbonded {
                 overflowForces<double><<<std::min((ovCap * 32 + 127) / 128, ovBlocks), 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslotD, fallback, ovWork);
                 CK(cudaEventRecord(evOvf, sOvf));
             }
+            if (besidePairs) besidePairs(st, withEnergy);
             const int gb = (maxGroups * 32 + 127) / 128;
             if (prm.allPairs) {
                 AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr, sposD, apRun};
@@ -861,6 +942,7 @@ struct Nonbonded {
                 if (withEnergy) groupForcesT<true, false, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
                 else groupForcesT<false, false, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
             }
+            if (afterPairs) afterPairs(st, withEnergy);
             if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
@@ -910,11 +992,17 @@ struct Nonbonded {
             return;
         }
         const int gb = (maxGroups * 32 + 127) / 128;
+        if (ljTab && !prm.ljpme) {
+            if (withEnergy) groupForcesT<true, false, false, float, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect, ljTab, ljCls, ljNc);
+            else groupForcesT<false, false, false, float, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect, ljTab, ljCls, ljNc);
+            return;
+        }
         if (prm.ljpme) {
             if (withEnergy) groupForcesT<true, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, sc6, govf, dDirect);
             else groupForcesT<false, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, sc6, govf, dDirect);
             return;
         }
+        if (ownPairs && ownPairs(st, withEnergy)) return;
         if (withEnergy) groupForcesT<true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
         else groupForcesT<false><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
     }

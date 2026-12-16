@@ -1,6 +1,6 @@
 """The native ESMFold2's regression gate, three arms:
 
-  folds    - real targets through ./cf-ef2 (--fast), scored against the deposited structure
+  folds    - real targets through ./cf-ef2 (the default path), scored against the deposited structure
              (af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
   oracles  - every ef2/data-*/ that carries an oracle-f32att/ (oracle.py --float32-attention:
@@ -46,6 +46,10 @@ if METAL:
     import gate_baseline  # noqa: E402
     A100, BASELINE = BASELINE, gate_baseline.baseline(HERE, write="--write" in sys.argv)
     TMP = tmp_dir("/tmp/metal-native-ef2-gate")
+else:   # (this card's own baseline, else the A100's: gate_baseline.py cuda_baseline)
+    sys.path.insert(0, REPO)
+    import gate_baseline  # noqa: E402
+    BASELINE = gate_baseline.cuda_baseline(HERE, write="--write" in sys.argv)
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
@@ -132,7 +136,7 @@ def oracle_cases():
 
 def run_oracle(data, fast):
     cmd = [os.path.join(REPO, "cf-ef2"), data, f"--weights={os.path.join(HERE, 'weights')}",
-           f"--oracle={data}/oracle-f32att", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else ["--exact"])
+           f"--oracle={data}/oracle-f32att", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--exact"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     got = {}
@@ -146,24 +150,20 @@ def run_oracle(data, fast):
 
 
 def served_arm():
-    """The fold cases again on one resident ef2-fast-600m server, as python/localfold/worker.py runs it (--fast, the
+    """The fold cases again on one resident ef2-fast-600m server, as python/localfold/worker.py runs it (the default path, the
     --warm=96,800 warm-up), each held to its own cold fold above (served.py). Not the two-rank case: the worker
     serves one GPU."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights
     trunk, tower = weights("ef2-fast-600m")
-    server = [os.path.join(REPO, "cf-ef2"), "-", f"--fold-bundle={trunk}", f"--esmc-bundle={tower}", "--fast",
+    server = [os.path.join(REPO, "cf-ef2"), "-", f"--weights={trunk}", f"--esmc-weights={tower}",
               "--warm=96,800"]
     jobs = []
     for case in fold_cases():
         name, inputs = case[0], case[1]
         featurise, fold = split(inputs)
-        # the standalone's (and the worker's) floor for per-atom tokens: 64 steps (standalone.cpp, ef2)
-        atomised = any(f.startswith(("--ligands=", "--smiles=", "--modify=")) for f in inputs) or any(
-            f.startswith("--job=") and any(k in open(f[6:]).read() for k in ('"ligand"', '"modifications"'))
-            for f in inputs)
-        jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}", f"--fold-bundle={trunk}",
-                            *featurise], fold + (["--steps=64"] if atomised else []), os.path.join(TMP, name + ".pdb")))
+        jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}", f"--weights={trunk}",
+                            *featurise], fold, os.path.join(TMP, name + ".pdb")))
     print("served on one ef2-fast-600m server:", flush=True)
     problems = served("ef2", server, jobs, TMP)
     for p in problems:

@@ -283,8 +283,9 @@ inline std::string upGatedTransition1(const std::string& B, int C, int I, bool& 
 
 // ---------------------------------------------------------------- fused weights
 // The triangle's projection and gate as one (C, 4C) matrix: [projection (2C) | gate (2C)].
-inline std::string projectionGate(const std::string& pre, int C) {
-  return concatColumns(pre + ".projectionGate~", C, {{pre + ".projection", 2 * C, false}, {pre + ".gate", 2 * C, false}});
+// (H: the hidden width, the projection's 2H columns over two; C everywhere but Protenix v1's template stack, below)
+inline std::string projectionGate(const std::string& pre, int C, int H) {
+  return concatColumns(pre + ".projectionGate~", C, {{pre + ".projection", 2 * H, false}, {pre + ".gate", 2 * H, false}});
 }
 // q, k, v and the gate as one (C, 4W) matrix. The grid attention stores q, k and the gate
 // (out, in) and v (in, out); `transposedQkg` says whether that holds.
@@ -609,6 +610,7 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
 
 inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trunk short of room (triangle, templateEmbedding)
 constexpr size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
+constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always in chunks)
 #include "fusedtriangle.cuh"
 #include "fused256.cuh"
 template <class T, class PT = float>
@@ -666,10 +668,10 @@ addHalfToBf16K(__nv_bfloat16* pair, const half* h, size_t n8) {
   }
   reinterpret_cast<uint4*>(pair)[i] = p;
 }
-inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int C, const std::string& w) {
+inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int C, const std::string& w, const char* via) {
   // (in chunks: a whole pass's product would be a pair-sized f16 tensor, the bytes the bf16 pair saves)
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / C));
-  half* o = scratch<half>("grid.out16", per * C);
+  half* o = scratch<half>(via, per * C);
   for (size_t r0 = 0; r0 < rows; r0 += per) {
     size_t r = std::min(per, rows - r0);
     linear<half, half>(gathered + r0 * Wd, o, r, Wd, C, w);
@@ -684,9 +686,10 @@ inline void lnPairRows(const float* pair, size_t r0, TO* out, size_t rows, int C
     reinterpret_cast<const PT*>(pair) + r0 * C, out, rows, C, W(scale), W(offset)));
 }
 // pair rows [r0, r0 + rows) += X W: the GEMM's own beta into an f32 pair, an f16 product and an add into a bf16 one
+// (via: that product's scratch, of X's OWN family - another family's may share X's slot)
 template <class T>
-inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, int in, int C, const std::string& w) {
-  if constexpr (std::is_same_v<T, half>) if (PAIR16) { rowOut16(X, pairRow(pair, r0, C), rows, in, C, w); return; }
+inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, int in, int C, const std::string& w, const char* via = "grid.out16") {
+  if constexpr (std::is_same_v<T, half>) if (PAIR16) { rowOut16(X, pairRow(pair, r0, C), rows, in, C, w, via); return; }
   needF32Pair("a precise-path product into the pair");
   linear<T, float>(X, pair + r0 * C, rows, in, C, w, false, 1.f);
 }
@@ -1100,6 +1103,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               bool divideByLength) {
   if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
+  // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
+  // stack, whose triangle is 128 wide on a 64-channel pair (protenix2's, v2, is 64). Every fused and blocked form below
+  // assumes H == C, so a wider triangle takes the unfused form - a 64-channel template stack's own already
+  const int HW = (int)(lenW(pre + ".projection") / (2 * (size_t)C));
+  if ((size_t)2 * HW * C != lenW(pre + ".projection") || HW <= 0) {
+    fprintf(stderr, "%s.projection has %zu elements, not C %d x 2H\n", pre.c_str(), lenW(pre + ".projection"), C); lfExit(1);
+  }
+  if (HW != C && (mg::splitting(pair) || TIGHT_STACK)) {
+    fprintf(stderr, "%s: a triangle %d wide on a %d-channel pair runs unsharded and with room only\n", pre.c_str(), HW, C); lfExit(1);
+  }
   // a, b and their product live in a PADDED np x np space per channel, np a multiple of 8, the
   // padding zero: the contraction is unchanged and cuBLAS's GEMM runs twice as fast on an aligned
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for
@@ -1113,7 +1126,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   // product and gate, five planes, would not fit with room to spare)
   // (whichever form runs gives back the other's buffers first: scratch outlives the call, so a whole form
   // taken while there was room would otherwise sit beside the blocks of the next call, which had none)
-  if (shortPair(pairs, C) || TIGHT_STACK || mg::splitting(pair)) {
+  if (HW == C && (shortPair(pairs, C) || TIGHT_STACK || mg::splitting(pair))) {
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
@@ -1124,13 +1137,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     }
     releaseScratch({ "trib." });
   }
-  std::string pg = projectionGate(pre, C);
+  std::string pg = projectionGate(pre, C, HW);
   T *a = nullptr, *b = nullptr;
   float* prod = nullptr;          // f32: in f16 the contraction (a sum over n of products) overflows
   auto buffers = [&](bool writesPad = false) {
-    a = scratch<T>("tri.a", cs * C); b = scratch<T>("tri.b", cs * C); prod = scratch<float>("tri.prod", cs * C);
+    a = scratch<T>("tri.a", cs * HW); b = scratch<T>("tri.b", cs * HW); prod = scratch<float>("tri.prod", cs * HW);
     if (np != n && !writesPad) {  // the padding is written by nothing here unless triGateK covers cs
-      CK(cudaMemsetAsync(a, 0, cs * C * sizeof(T), STREAM)); CK(cudaMemsetAsync(b, 0, cs * C * sizeof(T), STREAM));
+      CK(cudaMemsetAsync(a, 0, cs * HW * sizeof(T), STREAM)); CK(cudaMemsetAsync(b, 0, cs * HW * sizeof(T), STREAM));
     }
   };
   float alpha = divideByLength ? 1.f / n : 1.f, zero = 0.f;
@@ -1138,10 +1151,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   auto contract = [&]() {         // one n x n GEMM per channel: outgoing P = A B^T, incoming P = B^T A
     if (outgoing)
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, &alpha, b, cudaType<T>(), np,
-        cs, a, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, C, CUBLAS_COMPUTE_32F, algo));
+        cs, a, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, HW, CUBLAS_COMPUTE_32F, algo));
     else
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, &alpha, a, cudaType<T>(), np,
-        cs, b, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, C, CUBLAS_COMPUTE_32F, algo));
+        cs, b, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, HW, CUBLAS_COMPUTE_32F, algo));
   };
   if constexpr (std::is_same_v<T, half>) {
     // 🔴 AT 128 CHANNELS THE STREAMING KERNELS BEAT THE NARROW ONES on an SM with an A100's shared memory: the input
@@ -1160,7 +1173,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
-    bool wide = (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
+    bool wide = HW == C && (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
@@ -1226,6 +1239,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+            if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
               WITH_PAIR_T(
@@ -1260,51 +1274,56 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       });
       return;
     }
-    if (C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
+    if (HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
       // range is what overflowed), AF3's own activation precision
       __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
       __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
       __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
-      triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
+      // (a small pair: the kernels in warp sets, fused256.cuh's triInSets)
+      if (!triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                     triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), ab, bb, t2, n, np, cs, nullptr))
+        triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
       triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
-      triOut128(pb, pre, t2, into(pair), n, np, cs);
+      if (!triOutSets(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), nullptr, t2,
+                      into(pair), n, np, cs))
+        triOut128(pb, pre, t2, into(pair), n, np, cs);
       return;
     }
   }
-  size_t rowsPer = std::max<size_t>(1, CHUNK / (4 * C));
-  if (pairs > rowsPer && lever("tri.pgWhole", pairs * 4 * C * sizeof(T), {"tri.pg"})) rowsPer = pairs;   // (as the transition's)
-  buffers(std::is_same_v<T, half> && rowsPer >= pairs && (C & 31) == 0 && (np & 1) == 0);
+  size_t rowsPer = std::max<size_t>(1, CHUNK / (4 * HW));
+  if (pairs > rowsPer && lever("tri.pgWhole", pairs * 4 * HW * sizeof(T), {"tri.pg"})) rowsPer = pairs;   // (as the transition's)
+  buffers(std::is_same_v<T, half> && rowsPer >= pairs && (HW & 31) == 0 && (np & 1) == 0);
   T* norm = scratch<T>("tri.norm", pairs * C);
-  T* pgOut = scratch<T>("tri.pg", std::min(rowsPer, pairs) * 4 * C);
+  T* pgOut = scratch<T>("tri.pg", std::min(rowsPer, pairs) * 4 * HW);
   for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
     size_t rows = std::min(rowsPer, pairs - r0);
     lnPairRows<T>(pair, r0, norm + r0 * C, rows, C, pre + ".leftNormInputScale", pre + ".leftNormInputOffset");
-    linear<T, T>(norm + r0 * C, pgOut, rows, C, 4 * C, pg);
-    if (std::is_same_v<T, half> && r0 == 0 && rows == pairs && (C & 31) == 0 && (np & 1) == 0) {
-      triGateK<T><<<dim3((unsigned)((cs + 63) / 64), (unsigned)(C / 32)), dim3(32, 8), 0, STREAM>>>(
-        pgOut, mask, a, b, r0, rows, C, cs, n, np);
+    linear<T, T>(norm + r0 * C, pgOut, rows, C, 4 * HW, pg);
+    if (std::is_same_v<T, half> && r0 == 0 && rows == pairs && (HW & 31) == 0 && (np & 1) == 0) {
+      triGateK<T><<<dim3((unsigned)((cs + 63) / 64), (unsigned)(HW / 32)), dim3(32, 8), 0, STREAM>>>(
+        pgOut, mask, a, b, r0, rows, HW, cs, n, np);
     } else {
-      unsigned gc = std::is_same_v<T, half> && (C & 63) == 0 ? (unsigned)(C / 64) : (unsigned)((C + 31) / 32);
+      unsigned gc = std::is_same_v<T, half> && (HW & 63) == 0 ? (unsigned)(HW / 64) : (unsigned)((HW + 31) / 32);
       triGateK<T><<<dim3((unsigned)((rows + 31) / 32), gc), dim3(32, 8), 0, STREAM>>>(
-        pgOut, mask, a, b, r0, rows, C, cs, n, np);
+        pgOut, mask, a, b, r0, rows, HW, cs, n, np);
     }
   }
   contract();
-  rowsPer = std::max<size_t>(1, CHUNK / C);
-  T* centred = scratch<T>("tri.centred", std::min(rowsPer, pairs) * C);
+  rowsPer = std::max<size_t>(1, CHUNK / std::max(C, HW));
+  T* centred = scratch<T>("tri.centred", std::min(rowsPer, pairs) * HW);
   T* t1 = scratch<T>("tri.t1", std::min(rowsPer, pairs) * C);
   T* t2 = scratch<T>("tri.t2", std::min(rowsPer, pairs) * C);
   for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
     size_t rows = std::min(rowsPer, pairs - r0);
-    if (fitsSmem((size_t)C * 33 * 4)) {   // C * 33 floats of shared memory: past the 48 KB default from C = 373 (IntelliFold-2's 512)
-      launchCenterNorm<T>(prod, centred, r0, rows, C, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
+    if (fitsSmem((size_t)HW * 33 * 4)) {   // C * 33 floats of shared memory: past the 48 KB default from C = 373 (IntelliFold-2's 512)
+      launchCenterNorm<T>(prod, centred, r0, rows, HW, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
     } else {
       centerNormStreamK<T><<<(unsigned)((rows + 31) / 32), dim3(32, 8), 0, STREAM>>>(prod, centred, r0,
-        rows, C, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
+        rows, HW, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
     }
-    linear<T, T>(centred, t1, rows, C, C, pre + ".outputProjection");
+    linear<T, T>(centred, t1, rows, HW, C, pre + ".outputProjection");
     linear<T, T>(norm + r0 * C, t2, rows, C, C, pre + ".gatingLinear");
     WITH_PAIR_T(
       size_t gw = std::is_same_v<T, half> && std::is_same_v<PT, __nv_bfloat16> && ((rows * C) & 7) == 0 ? (rows * C) >> 3
@@ -1315,17 +1334,37 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 
 // ---------------------------------------------------------------- transition
 #include "fusedtransition.cuh"
+#include "glu90.cuh"
+#include "glu80.cuh"
 template <class T>
-void transition(float* x, size_t rows, int C, int factor, const std::string& pre, T* xnGiven = nullptr) {
+// rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
+// decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
+// for a call site that always takes its rows in chunks
+void transition(float* x, size_t rows, int C, int factor, const std::string& pre, T* xnGiven = nullptr, size_t rowsMost = 0) {
+  const bool neverWhole = rowsMost == NEVER_WHOLE;
+  if (neverWhole) rowsMost = rows;
   // the width is the weight's (OpenDDE's refiner is factor 2 where its trunk is 4)
   (void)factor;
   size_t w1 = lenW(pre + ".transition1");
-  if (w1 % (2 * (size_t)C)) { fprintf(stderr, "%s.transition1 has %zu elements, not C %d x 2I\n", pre.c_str(), w1, C); exit(1); }
+  if (w1 % (2 * (size_t)C)) { fprintf(stderr, "%s.transition1 has %zu elements, not C %d x 2I\n", pre.c_str(), w1, C); lfExit(1); }
   int I = (int)(w1 / (2 * (size_t)C));
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
   // (an FP8 card at 128 channels: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form, else the f16 fused kernel)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use(C, I, rows)) {
+    // Hopper, a bf16 pair: the widening as a wgmma GEMM with the LayerNorm folded into it (glu90.cuh), then the second GEMM into the
+    // pair as below. Rows a chunk within the same 512M-element budget for the [rows, I] gated activation
+    using B16 = __nv_bfloat16;
+    const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>(rows, ((size_t)1 << 29) / I) / glu90::BM * glu90::BM);
+    B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
+    for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+      size_t r = std::min(rowsPer, rows - r0);
+      glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+    }
+    return;
+  }
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
@@ -1348,8 +1387,8 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
           constexpr int MB = decltype(mbTag)::value > 0 ? decltype(mbTag)::value
                            : (CC <= 256 && WU == 8 && XR == 1) ? 2 : 1;      // (transitionUpK's own default)
           constexpr size_t smem = transitionUpSmem<CC, WU, NC, XR>();
-          const size_t full = std::min<size_t>(rows * I, (size_t)1 << 29);
-          const size_t budget = (!shortPair(rows, C) && lever("tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
+          const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
+          const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
           size_t rowsPer = transitionUpChunkRows<CC, WU, NC, XR>(smem, std::max<size_t>(R, budget / I));
           if (PAIR16) {
             // a bf16 pair: the gated rows in bf16 and the second GEMM bf16 throughout, accumulating straight into the
@@ -1402,10 +1441,27 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // there; here it measured LEVEL on a Colab T4: protenix2's fused transition 1083 ms against the LN, GEMM and
     // SwiGLU passes' ~1100, the folds within the card's drift. Not taken.)
   }
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && rows >= 16384 && glu80::use(C, I)) {
+    // a width the per-width kernels above are not built for (Mol-1's 448), off Hopper: the widening as one GEMM at any width a multiple
+    // of 64, the LayerNorm folded into it (glu80.cuh), then the second GEMM into the pair. (Hopper takes glu90.cuh at every width; here
+    // the per-width kernels stay where they exist, glu80 measuring 6-7% slower than them on an A100 and 2-14% on an RTX PRO 6000.)
+    using B16 = __nv_bfloat16;
+    const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
+    const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gatedbf"}))
+                        ? full : CHUNK / 2;
+    const size_t rowsPer = std::max<size_t>(glu80::BM, std::min<size_t>(rows, budget / I) / glu80::BM * glu80::BM);
+    B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
+    for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+      size_t r = std::min(rowsPer, rows - r0);
+      glu80::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+    }
+    return;
+  }
   // every row in one pass where the card has the room (OpenDDE at 255 tokens: the trunk's transitions 370 -> 353
   // ms for 0.6 GB; chunks of 1-8k rows, small enough for L2 to hold the widening, are 397-615 - the GEMMs lose more)
   size_t rowsPer = std::max<size_t>(1, CHUNK / (2 * I));
-  if (rows > rowsPer && lever("tr.whole", rows * (C + 3 * (size_t)I) * sizeof(T), {"tr.x", "tr.wide", "tr.gated"})) rowsPer = rows;
+  if (rows > rowsPer && !neverWhole && lever(rowsMost ? "tr.whole.msa" : "tr.whole", std::max(rows, rowsMost) * (C + 3 * (size_t)I) * sizeof(T), {"tr.x", "tr.wide", "tr.gated"})) rowsPer = rows;
   T* xn = xnGiven ? xnGiven : scratch<T>("tr.x", std::min(rowsPer, rows) * C);
   T* wide = scratch<T>("tr.wide", std::min(rowsPer, rows) * 2 * I);
   T* gated = scratch<T>("tr.gated", std::min(rowsPer, rows) * I);
@@ -1414,7 +1470,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     if (!xnGiven) lnPairRows<T>(x, r0, xn, r, C, pre + ".inputLayerNormScale", pre + ".inputLayerNormOffset");
     linear<T, T>(xnGiven ? xnGiven + r0 * C : xn, wide, r, C, 2 * I, pre + ".transition1");
     swiglu<T>(wide, gated, r, I);
-    linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2");
+    linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2", "tr.x");
   }
 }
 
@@ -1833,7 +1889,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // RTX PRO 6000 it is the largest of the three e4m3 forms' deviations from the f16 trunk for the smallest gain,
         // dev/af3.md; `f8a::gridIn8(pre, qkvg, pair, qkvgOut, n, 0, pairs, tr, wb, bias, heads, stride, tr && swapBias, kv8,
         // gateBias ? gateBias - 3 * C : nullptr, r0 * n, r0 * n + prs, C, 4 * Wd)` before each gridIn128 is the arm)
-        if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
+        const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
+        if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
+            gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
+                       qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) {}
+        else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
@@ -1841,6 +1901,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
+        else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
+                 gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
         else gridOut128(gathered, pre + ".outputProjection", into(pair), n, r0 * n, prs, tr, outBias);
       }
       // (on a card short of room given back: the next triangle's blocks size themselves by what is free)
@@ -1911,7 +1973,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       size_t srcRow = r0 * n;
       if (tr) {
         float* g32 = scratch<float>("grid.act32", prs * C);
-        if (C * elem % 16) { fprintf(stderr, "grid attention: %d channels are not 16-byte rows\n", C); exit(1); }
+        if (C * elem % 16) { fprintf(stderr, "grid attention: %d channels are not 16-byte rows\n", C); lfExit(1); }
         gatherTransposedK<<<blocks(prs * C * elem / 16), 256, 0, STREAM>>>(pair, g32, n, C, r0, rows, elem);
         src = g32; srcRow = 0;
       }
@@ -1924,7 +1986,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
-      if (C * sizeof(T) % 16) { fprintf(stderr, "grid attention: %d channels are not 16-byte rows\n", C); exit(1); }
+      if (C * sizeof(T) % 16) { fprintf(stderr, "grid attention: %d channels are not 16-byte rows\n", C); lfExit(1); }
       gatherTransposedK<<<blocks(prs * C * sizeof(T) / 16), 256, 0, STREAM>>>(norm, g, n, C, r0, rows, sizeof(T));
       act = g;
     }
@@ -1998,7 +2060,10 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   // (Ampere on: on a Colab T4, which has no f32 -> bf16 conversion instruction, it was level or slower - protenix2's
   // trunk 5654/6045/6589 -> 5725/6102/6602 ms, OpenDDE's 14811/14693 -> 14603/14694 - where the 128-channel track's
   // was 2.7% faster)
-  if (C != 128) return (C == 256 || C == 384 || C == 512) && bf16Tensor();
+  // (any width a multiple of 64 since glu80.cuh: Mol-1's 448 took its pair in f32 for being none of 256, 384 or 512, though every
+  // update there - the unfused triangle and grid attention, the generic transition - takes a bf16 pair. Mol-1 at 512 tokens:
+  // A100 6.08 -> 5.79 s, GH200 2.69 -> 2.47, RTX PRO 6000 4.63 -> 4.24; its 5CAJ fold 0.118 A from the f32 pair's)
+  if (C != 128) return C % 64 == 0 && bf16Tensor();
   bool narrow = triFusedFits<__nv_bfloat16>();
   bool wide = n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(128));
   std::string A = B0 + ".pairAttention1";

@@ -33,3 +33,11 @@ omm/nbtest
 omm/omm-md
 omm/openmm/lib/
 omm/omm-relax
+
+# cf-rfd4p writes a job's featurised input beside the job file (--work-dir= puts it elsewhere)
+*.featurised/
+*.featurised-gen/
+
+# MSA Pairformer's exported weights (dev/tools/export_msap.py), and the training quick start's directories
+/weights/
+/work/

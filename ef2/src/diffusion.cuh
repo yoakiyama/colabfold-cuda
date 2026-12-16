@@ -374,6 +374,7 @@ __global__ void biasSoftmaxK(float* __restrict__ S, const B* __restrict__ bias, 
     }
     __syncthreads();
     m = red[0];
+    __syncthreads();
     float sum = 0;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -453,6 +454,9 @@ __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size
 // its biases those rows alone, made from its rows of the pair; the attention's output rows all-gathered after each
 // block. 0: every query (one GPU)
 inline int EF2_QLO = 0, EF2_QROWS = 0;
+// the row-split paths taken this fold: several GPUs - or ONE card short of room for a released model's whole pairs,
+// which folds as a single rank of them (ef2.cu)
+inline bool EF2_SPLIT = false;
 // [T * T, H] -> the flash kernel's [H, T, stride] f16, log2(e)-scaled (the padding columns stay as cleared)
 __global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int stride) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -645,10 +649,10 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   // whole-pair path and ran out allocating the biases beside the 16 GB pair)
   const size_t biasBytes = (size_t)d.tokenBlocks * d.heads * (d.flashBias ? (size_t)T * d.stride : P) * (d.biasHalf ? 2 : 4);
   const bool shardedQ = EF2_QROWS > 0;
-  if (shardedQ && !d.flashBias) { fprintf(stderr, "several GPUs: the token attention wants the flash form (--fast)\n"); exit(1); }
+  if (shardedQ && !d.flashBias) { fprintf(stderr, "several GPUs: the token attention wants the flash form (--fast)\n"); lfExit(1); }
   const int biasRows = shardedQ ? EF2_QROWS : T;
   if (shardedQ || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes)) {
-    if (check) { fprintf(stderr, "the oracle check wants the whole conditioning pair\n"); exit(1); }
+    if (check) { fprintf(stderr, "the oracle check wants the whole conditioning pair\n"); lfExit(1); }
     for (int b = 0; b < d.tokenBlocks; ++b) {
       if (d.flashBias) {
         half* h = dallocT<half>((size_t)d.heads * biasRows * d.stride);

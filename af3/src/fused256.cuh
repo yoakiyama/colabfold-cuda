@@ -139,6 +139,81 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
   }
 }
 
+// transitionUpK for a small pair, in warp sets (triInSK's reason): a block is RW row tiles of 16 and SETS sets of RW
+// warps - the rows LayerNorm'd once by all of them, then set k takes the intermediate's 16-column chunks k, k + SETS, ...
+// through stages of its own and writes their gated columns itself. W1t: tileTransitionUp's 32-column tiles.
+template <int C, int RW, int SETS> __host__ __device__ constexpr size_t transitionUpSSmem() {
+  const size_t stage = (size_t)2 * C * 16 * 2, rows = (size_t)16 * RW * (C + 8) * 2;
+  return SETS * stage + (rows > SETS * stage ? rows : SETS * stage);
+}
+template <int C, int RW, int SETS, class PT, class TG>
+__global__ void __launch_bounds__(RW * SETS * 32, 1)
+transitionUpSK(const float* __restrict__ x, const float* __restrict__ lnScale,
+    const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I) {
+  constexpr int NC = 16, WARPS = RW * SETS, R = 16 * RW, NTS = 32 * RW, LDX = C + 8, KS = C / 16;
+  constexpr size_t STAGE = (size_t)2 * C * NC * 2;
+  static_assert((C * (NC / 8)) % NTS == 0 && R % WARPS == 0, "whole pieces a thread, whole rows a warp");
+  auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW, tix = (int)threadIdx.x - set * NTS;
+  half* Xs = (half*)(smem + SETS * STAGE);              // (the rows, then every set's second stage)
+  auto Wa = [&](int s) { return (half*)(smem + (s * SETS + set) * STAGE); };
+  auto Wb = [&](int s) { return Wa(s) + C * NC; };
+  const size_t row0 = (size_t)blockIdx.x * R;
+  const int steps = I / NC / SETS;
+  constexpr int ITER = C * (NC / 8) / NTS;
+  const int k0 = tix / (NC / 8), c0_ = (tix % (NC / 8)) * 8, sw0 = sw(k0, c0_);
+  auto issue = [&](int j, int st) {
+    half *a = Wa(st) + sw0, *b = Wb(st) + sw0;
+    const half* base = W1t + ((size_t)(j * NC / 32) * C + k0) * 32 + (j * NC) % 32 + c0_;
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+      const half* src = base + (size_t)it * (NTS / (NC / 8)) * 32;
+      const int off = it * (NTS / (NC / 8)) * NC;
+      cpAsync16(a + off, src, true);
+      cpAsync16(b + off, src + (size_t)C * I, true);
+    }
+    cpCommit();
+  };
+  issue(set, 0);
+  lnRowsToShared<C, R, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
+                                  lnScale, lnOffset, Xs, LDX, warp, lane);
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) { ldsm4(xa[ks], Xs + (rw * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8); }
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  const size_t r0 = row0 + rw * 16 + g, r1 = r0 + 8;
+  for (int it = 0; it < steps; ++it) {
+    const int j = it * SETS + set, st = it & 1;
+    cpWait<0>();
+    __syncthreads();
+    if (it + 1 < steps) { issue(j + SETS, st ^ 1); }
+    const half *a = Wa(st), *b = Wb(st);
+    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      uint32_t fa[4], fb[4];
+      ldsm4t(fa, a + sw(ks * 16 + kl, cl));
+      ldsm4t(fb, b + sw(ks * 16 + kl, cl));
+      mma16816(ha[0], xa[ks], fa[0], fa[1]); mma16816(ha[1], xa[ks], fa[2], fa[3]);
+      mma16816(hb[0], xa[ks], fb[0], fb[1]); mma16816(hb[1], xa[ks], fb[2], fb[3]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; ++nt) {
+      auto gate = [&](int e) { float v = ha[nt][e]; return v * sigmH(v) * hb[nt][e]; };
+      const int c = j * NC + nt * 8 + tig * 2;
+      if constexpr (std::is_same_v<TG, half>) {
+        if (r0 < rows) { *reinterpret_cast<uint32_t*>(gated + r0 * I + c) = pack2(gate(0), gate(1)); }
+        if (r1 < rows) { *reinterpret_cast<uint32_t*>(gated + r1 * I + c) = pack2(gate(2), gate(3)); }
+      } else {
+        if (r0 < rows) { *reinterpret_cast<__nv_bfloat162*>(gated + r0 * I + c) = __floats2bfloat162_rn(gate(0), gate(1)); }
+        if (r1 < rows) { *reinterpret_cast<__nv_bfloat162*>(gated + r1 * I + c) = __floats2bfloat162_rn(gate(2), gate(3)); }
+      }
+    }
+  }
+}
 // transitionUpK's weights as it streams them (see tileColumns): 2 C I halves, each half's
 // 32-column tiles [C][32] contiguous
 inline void tileTransitionUp(const half* W1, int C, int I, half* out) {
@@ -767,6 +842,287 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
   }
 }
 
+// The triangle's input kernel for a SMALL pair, where the card is idle and a call is one block's latency (68 residues:
+// 81 blocks on 108 SMs, each warp stalled three cycles in four on its own chain of MMAs): a block is RW row tiles of
+// 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of them (16 / SETS rows a warp), then set k takes the
+// weight's steps k, k + SETS, ... through stages of its own, so a warp's chain is 20 / SETS steps where it was 20.
+// triIn256K's weight tiles, outputs and arithmetic (C 128, the whole plane; bias: AF2's, or none).
+// its shared memory: each set's first stage, then a region that is the rows until they are fragments and after that
+// each set's second stage and the a/b and t2 staging
+template <int C, int RW, int SETS, class TA> __host__ __device__ constexpr size_t triInSTail() {
+  return (size_t)SETS * 2 * 8 * (16 * RW + 8) * sizeof(TA) + (size_t)RW * SETS * 16 * 32 * 2;
+}
+template <int C, int RW, int SETS, class TA> __host__ __device__ constexpr size_t triInSSmem() {
+  const size_t rows = (size_t)16 * RW * (C + 8) * 2, stage = (size_t)2 * C * 16 * 2, late = SETS * stage + triInSTail<C, RW, SETS, TA>();
+  return SETS * stage + (rows > late ? rows : late);
+}
+template <int C, int RW, int SETS, class TA, class PT, bool BIAS = false>
+__global__ void __launch_bounds__(RW * SETS * 32, 1)
+triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
+    TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs,
+    const float* __restrict__ bias) {
+  constexpr int NC = 16, CH = NC / 2, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDW = NC, KS = C / 16, LDT = R + 8;
+  constexpr size_t STAGE = (size_t)2 * C * LDW * 2, XB = (size_t)R * LDX * 2, TB = (size_t)2 * CH * LDT * sizeof(TA);
+  constexpr int abSteps = C / CH, allSteps = abSteps + C / NC / 2, steps = allSteps / SETS;
+  static_assert(allSteps % SETS == 0 && abSteps % SETS == 0, "the sets reach the gating linear's steps together");
+  static_assert((C * (NC / 8)) % NTS == 0 && R % WARPS == 0, "whole pieces a thread, whole rows a warp");
+  auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
+  const unsigned pp = (unsigned)np * (unsigned)np;
+  auto pairOf = [&](unsigned q) -> size_t {
+    if (q >= pp) return SIZE_MAX;
+    unsigned i = q / (unsigned)np, j = q - i * (unsigned)np;
+    return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
+  };
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW, tix = (int)threadIdx.x - set * NTS;
+  half* Xs = (half*)(smem + SETS * STAGE);
+  auto W0 = [&](int s) { return (half*)(smem + (s * SETS + set) * STAGE); };
+  auto W1 = [&](int s) { return W0(s) + C * LDW; };
+  unsigned char* tail = smem + 2 * SETS * STAGE;
+  TA* Ta = (TA*)(tail + set * TB);
+  TA* Tb = Ta + CH * LDT;
+  half* Ys = (half*)(tail + SETS * TB) + warp * 16 * 32;
+  const unsigned row0 = blockIdx.x * R;
+  constexpr int ITER = C * (NC / 8) / NTS;
+  const int k0 = tix / (NC / 8), c0_ = (tix % (NC / 8)) * 8, swk = sw(k0, c0_);
+  auto issue = [&](int j, int st) {
+    half *w0 = W0(st) + swk, *w1 = W1(st) + swk;
+    const half* base = j < abSteps ? Wt + ((size_t)j * C + k0) * NC + c0_
+                                   : Wt + ((size_t)(abSteps + 2 * (j - abSteps)) * C + k0) * NC + c0_ + (size_t)2 * C * C;
+    const size_t w1Off = j < abSteps ? (size_t)2 * C * C : (size_t)C * NC;
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+      int off = it * (NTS / (NC / 8)) * NC;
+      cpAsync16(w0 + off, base + off, true);
+      cpAsync16(w1 + off, base + off + w1Off, true);
+    }
+    cpCommit();
+  };
+  issue(set, 0);
+  lnRowsToShared<C, R, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) { ldsm4(xa[ks], Xs + (rw * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8); }
+  const int lr0 = rw * 16 + g, lr1 = lr0 + 8;
+  const size_t pr0 = pairOf(row0 + lr0), pr1 = pairOf(row0 + lr1);
+  const float m0 = pr0 != SIZE_MAX ? (mask ? mask[pr0] : 1.f) : 0.f, m1 = pr1 != SIZE_MAX ? (mask ? mask[pr1] : 1.f) : 0.f;
+  const int ch0 = tix / (R / 8), r8 = (tix % (R / 8)) * 8;
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  for (int it = 0; it < steps; ++it) {
+    const int j = it * SETS + set, st = it & 1;
+    const bool gating = j >= abSteps;
+    cpWait<0>();
+    __syncthreads();
+    if (it + 1 < steps) { issue(j + SETS, st ^ 1); }
+    const half *w0 = W0(st), *w1 = W1(st);
+    float p[NC / 8][4] = {}, q[NC / 8][4] = {};
+    uint32_t f0[4], f1[4];
+    ldsm4t(f0, w0 + sw(kl, cl));
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      ldsm4t(f1, w1 + sw(ks * 16 + kl, cl));
+      mma16816(p[0], xa[ks], f0[0], f0[1]); mma16816(p[1], xa[ks], f0[2], f0[3]);
+      if (ks + 1 < KS) { ldsm4t(f0, w0 + sw((ks + 1) * 16 + kl, cl)); }
+      mma16816(q[0], xa[ks], f1[0], f1[1]); mma16816(q[1], xa[ks], f1[2], f1[3]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; ++nt) {
+      int col = gating ? 4 * C + 2 * (j - abSteps) * NC + nt * 8 + tig * 2 : j * NC + nt * 8 + tig * 2;
+      int qcol = gating ? col + NC : 2 * C + col;
+      if constexpr (BIAS) {
+        float2 bp = __ldg(reinterpret_cast<const float2*>(bias + col));
+        float2 bq = __ldg(reinterpret_cast<const float2*>(bias + qcol));
+        p[nt][0] += bp.x; p[nt][1] += bp.y; p[nt][2] += bp.x; p[nt][3] += bp.y;
+        q[nt][0] += bq.x; q[nt][1] += bq.y; q[nt][2] += bq.x; q[nt][3] += bq.y;
+      }
+    }
+    if (gating) {
+      int c0 = 2 * (j - abSteps) * NC;                         // p the first tile's columns, q the second's
+      const int sy = (g >> 1) & 3;
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        int c8p = (nt ^ sy) * 8 + tig * 2, c8q = ((nt + 2) ^ sy) * 8 + tig * 2;
+        *reinterpret_cast<half2*>(Ys + g * 32 + c8p) = __floats2half2_rn(p[nt][0], p[nt][1]);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8p) = __floats2half2_rn(p[nt][2], p[nt][3]);
+        *reinterpret_cast<half2*>(Ys + g * 32 + c8q) = __floats2half2_rn(q[nt][0], q[nt][1]);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8q) = __floats2half2_rn(q[nt][2], q[nt][3]);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        int r = i * 8 + g, c = tig * 8, csw = (tig ^ sy) * 8;
+        unsigned qa = row0 + rw * 16 + r;
+        if (qa < pp) { *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw); }
+      }
+      __syncwarp();
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        int ch = nt * 4 + tig;
+        Ta[ch * LDT + lr0] = TA(p[nt][0] * sigmH(q[nt][0]) * m0);
+        Tb[ch * LDT + lr0] = TA(p[nt][1] * sigmH(q[nt][1]) * m0);
+        Ta[ch * LDT + lr1] = TA(p[nt][2] * sigmH(q[nt][2]) * m1);
+        Tb[ch * LDT + lr1] = TA(p[nt][3] * sigmH(q[nt][3]) * m1);
+      }
+      __syncthreads();
+      if (tix < CH * (R / 8)) {
+        unsigned row = row0 + r8;
+        if (row < cs) {
+          size_t at = (size_t)(j * CH + ch0) * cs + row;
+          *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
+          *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+        }
+      }
+    }
+  }
+}
+
+// The triangle's output kernel for a small pair at ANY width, the weight streamed: triOutSK holds Wout whole (35 KB at
+// 128 channels; 135 KB at 256, ESMFold2's). A block is RW row tiles of 16 and SETS sets of RW warps: the product tile
+// centre-normed once by all of them into A fragments, then set k streams Wout's 16-column tiles k, k + SETS, ... through
+// stages of its own and finishes each tile's columns (gate, residual) itself. Unbiased; a 16-bit product, the padded plane.
+template <int C, int RW, int SETS, class TP> __host__ __device__ constexpr size_t triOutWSmem() {
+  const size_t stage = (size_t)C * 16 * 2, early = (size_t)C * (16 * RW + 16 / sizeof(TP)) * sizeof(TP) + (size_t)16 * RW * (C + 8) * 2 + (size_t)2 * C * 4,
+               late = SETS * stage + (size_t)RW * SETS * 16 * 20 * 4;
+  return SETS * stage + (early > late ? early : late);
+}
+template <int C, int RW, int SETS, class TP, class PT>
+__global__ void __launch_bounds__(RW * SETS * 32, 1) triOutWK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
+    const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const half* __restrict__ t2,
+    float* __restrict__ pair, int n, int np, size_t cs) {
+  const size_t pp = (size_t)np * np;
+  constexpr int PV = 16 / sizeof(TP), NC = 16, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDP = R + PV, LDX = C + 8, KS = C / 16;
+  constexpr int TPR = NTH / R, CPT = C / TPR, steps = C / NC / SETS;
+  constexpr size_t STAGE = (size_t)C * NC * 2;
+  static_assert(sizeof(TP) == 2 && (C / NC) % SETS == 0 && CPT % 8 == 0 && (C * (NC / 8)) % NTS == 0 && (C * (R / PV)) % NTH == 0, "whole pieces a thread");
+  extern __shared__ __align__(16) unsigned char smem[];
+  unsigned char* B = smem + SETS * STAGE;
+  TP* Ps = (TP*)B;                                                  // [C][LDP]
+  half* Xs = (half*)(B + (size_t)C * LDP * sizeof(TP));             // [R][LDX]
+  float* Ns = (float*)(Xs + R * LDX);                               // [2][C]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW, tix = (int)threadIdx.x - set * NTS;
+  auto Wst = [&](int s) { return (half*)((s ? B : smem) + set * STAGE); };
+  float* Ys = (float*)(B + SETS * STAGE) + warp * 16 * 20;
+  for (int c = threadIdx.x; c < C; c += NTH) { Ns[c] = cnScale[c]; Ns[C + c] = cnOffset[c]; }
+  const size_t tile = blockIdx.x;
+  const int k0 = tix / (NC / 8), c0 = (tix % (NC / 8)) * 8;
+  auto issue = [&](int j, int st) {
+    half* w = Wst(st);
+#pragma unroll
+    for (int it = 0; it < C * (NC / 8) / NTS; ++it) {
+      const int k = k0 + it * (NTS / (NC / 8));
+      cpAsync16(w + stageSw<NC>(k, c0), Woutt + ((size_t)j * C + k) * NC + c0, true);
+    }
+    cpCommit();
+  };
+  issue(set, 0);
+  {
+    const int c0_p = (int)threadIdx.x / (R / PV), r0_p = ((int)threadIdx.x % (R / PV)) * PV;
+    const size_t row = tile * R + r0_p;
+    const bool ok = row < cs;
+    const TP* srcBase = prod + (ok ? row : 0);
+#pragma unroll
+    for (int it = 0; it < (C * (R / PV)) / NTH; ++it) {
+      const int c = c0_p + it * (NTH / (R / PV));
+      cpAsync16(Ps + c * LDP + r0_p, srcBase + (size_t)c * cs, ok);
+    }
+    cpCommit();
+  }
+  auto pairOf = [&](size_t q) -> size_t {
+    if (q >= pp) return SIZE_MAX;
+    unsigned u = (unsigned)q, i = u / (unsigned)np, j = u - i * (unsigned)np;
+    return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
+  };
+  cpWait<0>();
+  __syncthreads();
+  {
+    const int r = threadIdx.x / TPR, cb = ((int)threadIdx.x % TPR) * CPT;
+    float s = 0.f;
+#pragma unroll 8
+    for (int c = cb; c < cb + CPT; ++c) { s += (float)Ps[c * LDP + r]; }
+#pragma unroll
+    for (int o = 1; o < TPR; o <<= 1) { s += __shfl_xor_sync(~0u, s, o); }
+    const float mean = s / C;
+    float q = 0.f;
+#pragma unroll 8
+    for (int c = cb; c < cb + CPT; ++c) { const float d = (float)Ps[c * LDP + r] - mean; q += d * d; }
+#pragma unroll
+    for (int o = 1; o < TPR; o <<= 1) { q += __shfl_xor_sync(~0u, q, o); }
+    const float inv = rsqrtf(q / C + 1e-5f);
+#pragma unroll
+    for (int cc = cb; cc < cb + CPT; cc += 8) {
+      uint32_t w[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int c = cc + 2 * e;
+        w[e] = pack2(((float)Ps[c * LDP + r] - mean) * inv * Ns[c] + Ns[C + c],
+                     ((float)Ps[(c + 1) * LDP + r] - mean) * inv * Ns[c + 1] + Ns[C + c + 1]);
+      }
+      *reinterpret_cast<uint4*>(Xs + r * LDX + cc) = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+  }
+  __syncthreads();
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) { ldsm4(xa[ks], Xs + (rw * 16 + (lane & 15)) * LDX + ks * 16 + cl); }
+  // a tile's 16 columns of the warp's 16 rows, as the epilogue takes them: piece i - rows i * 8 + lane / 4, four columns
+  const int er = lane >> 2, ec4 = (lane & 3) * 4;
+  size_t pe[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) { pe[i] = pairOf(tile * R + rw * 16 + i * 8 + er); }
+  for (int it = 0; it < steps; ++it) {
+    const int j = it * SETS + set, st = it & 1, ec = j * NC + ec4;
+    float4 pv[2]; uint2 gv[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      if (pe[i] != SIZE_MAX) {
+        pv[i] = pairLd4<PT>(pair, pe[i] * C + ec);
+        gv[i] = *reinterpret_cast<const uint2*>(t2 + (tile * R + rw * 16 + i * 8 + er) * C + ec);
+      }
+    }
+    cpWait<0>();
+    __syncthreads();
+    if (it + 1 < steps) { issue(j + SETS, st ^ 1); }
+    const half* w = Wst(st);
+    float acc[2][4] = {};
+    {
+      uint32_t f[2][4];
+      ldsm4t(f[0], w + stageSw<NC>(kl, cl));
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        const int cur = ks & 1;
+        if (ks + 1 < KS) { ldsm4t(f[cur ^ 1], w + stageSw<NC>((ks + 1) * 16 + kl, cl)); }
+        mma16816(acc[0], xa[ks], f[cur][0], f[cur][1]);
+        mma16816(acc[1], xa[ks], f[cur][2], f[cur][3]);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int c = nt * 8 + tig * 2;
+      *reinterpret_cast<float2*>(Ys + g * 20 + c) = make_float2(acc[nt][0], acc[nt][1]);
+      *reinterpret_cast<float2*>(Ys + (g + 8) * 20 + c) = make_float2(acc[nt][2], acc[nt][3]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      if (pe[i] == SIZE_MAX) continue;
+      const float4 a4 = *reinterpret_cast<const float4*>(Ys + (i * 8 + er) * 20 + ec4);
+      float4 v = pv[i];
+      const float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&gv[i].x));
+      const float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&gv[i].y));
+      v.x += a4.x * sigmH(g01.x); v.y += a4.y * sigmH(g01.y);
+      v.z += a4.z * sigmH(g23.x); v.w += a4.w * sigmH(g23.y);
+      pairSt4<PT>(pair, pe[i] * C + ec, v);
+    }
+    __syncwarp();
+  }
+}
+
 inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
@@ -797,8 +1153,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
-    if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); exit(1); }
-  if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); exit(1); }
+    if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
+  if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
   constexpr int R = 16 * WARPS;
   size_t P = (size_t)L * L;
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16);
@@ -806,7 +1162,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
     if (ob) {
       // AF2's output bias - and its f32 product kept f32 in the tile, as AF2's own kernels keep it (the bf16 tile
       // read the triangle's update 2e-3 off theirs; a float tile at 128 channels is ~34 KB, inside a T4)
-      if constexpr (sizeof(TP) == 4 && !std::is_same_v<T2, half>) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 product\n"); exit(1); }
+      if constexpr (sizeof(TP) == 4 && !std::is_same_v<T2, half>) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 product\n"); lfExit(1); }
       else if constexpr (sizeof(TP) == 4) {
         constexpr size_t smem = triangleOutSmem<C, WARPS, float, 32, TP>();
         WITH_PAIR_T(
@@ -844,3 +1200,71 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   }
 }
 
+// The triangle's input kernel while its 64-row blocks fit the card in ONE wave (triInSK, a bf16 pair's a and b at 128
+// channels): four warp sets a block where every block has an SM to itself (to 83 residues on an A100), two sets where
+// an SM holds three (to 144). false: not taken - past that the streaming kernels. A100, the fold: 68 residues
+// 55.0 -> 52.8 ms, 88 70.2 -> 63.7, 112 77.7 -> 71.4, 128 92.3 -> 88.3, 144 104.1 -> 100.8. (128-row blocks of two
+// sets lose to both: 128 residues 94.2, 160 118.8 against the streaming kernel's 116.8.)
+inline bool triInSets(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt,
+                      __nv_bfloat16* a, __nv_bfloat16* b, half* t2, int L, int Lp, size_t plane, const float* bias) {
+  using B = __nv_bfloat16;
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
+  if (!smallSetsCard()) return false;
+  const size_t nb64 = (plane + 63) / 64;
+  const size_t s44 = triInSSmem<128, 4, 4, B>(), s42 = triInSSmem<128, 4, 2, B>();
+  const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
+#define TRI_IN_SETS(RW, SETS, smem, nb) \
+  WITH_PAIR_T( \
+    if (bias) { \
+      static LF_TLS bool attr = false; \
+      if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT, true>), (int)(smem)); attr = true; } \
+      triInSK<128, RW, SETS, B, PT, true><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias); \
+    } else { \
+      static LF_TLS bool attr = false; \
+      if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT, false>), (int)(smem)); attr = true; } \
+      triInSK<128, RW, SETS, B, PT, false><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias); \
+    })
+  if (nb64 <= (size_t)sms && fitsSmem(s44)) { TRI_IN_SETS(4, 4, s44, nb64); return true; }
+  if (nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
+#undef TRI_IN_SETS
+  return false;
+}
+
+// The triangle's output kernel where every 64-row block has an SM to itself (triOutSK, two warp sets - a set a half of
+// the output columns: a call at 68 residues 12.9 -> 12.0 us, the fold 50.2 -> 49.7 ms; four sets 50.6). false: not taken.
+inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float* cnO, const half* Wout, const float* bias,
+                       const half* t2, float* pair, int L, int Lp, size_t plane) {
+  using B = __nv_bfloat16;
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  const size_t nb = (plane + 63) / 64, smem = triOutSSmem<128, 4, 2, B>();
+  if (!smallSetsCard() || nb > (size_t)sms || !fitsSmem(smem)) return false;   // (bias: AF2's, or none)
+  WITH_PAIR_T(
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((triOutSK<128, 4, 2, B, PT>), (int)smem); attr = true; }
+    triOutSK<128, 4, 2, B, PT><<<(unsigned)nb, 32 * 4 * 2, smem, STREAM>>>(prod, cnS, cnO, Wout, t2, pair, L, Lp, plane, bias));
+  return true;
+}
+
+// The triangle attention's input projection while its 64-row blocks fit the card in ONE wave (gridInSK), as
+// triInSets below: four warp sets a block where every block has an SM to itself, two to 2.5 blocks an SM (128 residues;
+// at 144 the two-set form is 101.3 ms against 100.8). A call at 68 residues 16.3 -> 12.0 us; the fold 68 / 96 / 112 /
+// 128 residues 52.7 -> 51.2, 65.7 -> 65.3, 71.4 -> 71.1, 88.3 -> 87.2 ms.
+inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, const half* Wq, const float* qb, half* out,
+                       int L, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, const uint8_t* kv8,
+                       int C, int NQ, bool swap) {
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
+  if (!smallSetsCard() || C != 128 || NQ != 512 || kv8 || heads > 8) return false;
+  const size_t nb = (rows + 63) / 64, s4 = gridInSSmem<128, 512, 4, 4>(), s2 = gridInSSmem<128, 512, 4, 2>();
+  const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
+#define GRID_IN_SETS(SETS, smem) \
+  WITH_PAIR_T( \
+    static LF_TLS bool attr = false; \
+    if (!attr) { smemAttr((gridInSK<128, 512, 4, SETS, PT>), (int)(smem)); attr = true; } \
+    gridInSK<128, 512, 4, SETS, PT><<<(unsigned)nb, 32 * 4 * SETS, smem, STREAM>>>(pair, lnS, lnO, Wq, out, L, rows, tr, Wb, bias, heads, stride, qb, swap))
+  if (nb <= (size_t)sms && fitsSmem(s4)) { GRID_IN_SETS(4, s4); return true; }
+  if (nb <= std::min(seats(s2), (size_t)5 * sms / 2)) { GRID_IN_SETS(2, s2); return true; }
+#undef GRID_IN_SETS
+  return false;
+}

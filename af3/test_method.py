@@ -1,11 +1,12 @@
 """Boltz-2 method-conditioning gate: parser, features, official embedding seam,
-V100 default regressions, MD folds, and method changes on batches and a server.
+default regressions, MD folds, and method changes on batches and a server.
 
 python af3/test_method.py --out=/tmp/method-gate --baseline=<original cf-af3>
     --baseline-featuriser=<original af3-featurise> --weights-dir=<cache>
     --fixture=<method_reference.py output> --kernel=<test_method_kernel binary>
 
-The two visible GPUs are used for independent folds. No MD trajectory equivalence
+The GPU gates use float32 for reproducibility; normal folds retain the default
+fast path. Two visible GPUs are used for independent folds. No MD trajectory equivalence
 or whole-model numerical equivalence to Boltz's Python implementation is claimed.
 """
 import argparse
@@ -32,6 +33,8 @@ def main():
     p.add_argument('--baseline',type=Path,required=True)
     p.add_argument('--baseline-featuriser',type=Path,required=True)
     p.add_argument('--weights-dir',type=Path,required=True)
+    p.add_argument('--boltz-weights',type=Path,help='Boltz-2 checkpoint (default: <weights-dir>/af3am-boltz2)')
+    p.add_argument('--af3-weights',type=Path,help='AF3 checkpoint (default: <weights-dir>/af3am-af3)')
     p.add_argument('--boltz',type=Path,default=Path.home()/'boltz')
     p.add_argument('--fixture',type=Path)
     p.add_argument('--kernel',type=Path)
@@ -119,8 +122,8 @@ def main():
     save();print('Official embedding seam passed, max error',max(errors.values()),flush=True)
 
     # The low-level interface loads explicitly supplied bundles and prepared inputs.
-    boltz_bundle=args.weights_dir/'af3am-boltz2'
-    af3_bundle=args.baseline.resolve().parents[1]/'official_weights'
+    boltz_bundle=args.boltz_weights or args.weights_dir/'af3am-boltz2'
+    af3_bundle=args.af3_weights or args.weights_dir/'af3am-af3'
     protocol=['--exact','--steps=200','--recycles=3','--samples=5','--update=euler','--schedule=karras','--seed=42']
 
     def atoms(path):
@@ -137,7 +140,7 @@ def main():
         if bundle_override is not None:bundle=Path(bundle_override)
         flags=[f for f in protocol if not f.startswith('--samples=')]+['--samples='+str(samples)]
         if cap is not None:flags.append('--max-parallel-samples='+str(cap))
-        log,seconds=run(tag,[tool,directory,'--bundle='+str(bundle),'--family='+family,
+        log,seconds=run(tag,[tool,directory,'--weights='+str(bundle),'--family='+family,
                              *flags,'--out='+str(output)],gpu)
         assert f'(200 steps x {samples})' in log and '(4 passes)' in log
         for k in range(samples):validate(args.out/f'{tag}_sample{k}.pdb',n)
@@ -147,11 +150,13 @@ def main():
             counts=[int(x) for x in re.findall(r'diffusion batch \d+: (\d+) samples',log)]
             assert counts and max(counts)<=cap and sum(counts)==samples,counts
             report['folds'][tag]['batch_sizes']=counts
+        else:
+            assert 'diffusion batch ' not in log,'an uncapped fold used the opt-in batching path'
         save()
         return output
 
     # Prime the blob's decompressed cache once, then compare independent processes
-    # on the two V100s. The original binary is held unchanged throughout.
+    # on the two visible GPUs. The baseline binary is held unchanged throughout.
     old_xray=fold('old-xray',default,tool=args.baseline,gpu=0)
     with ThreadPoolExecutor(max_workers=2) as pool:
         left=pool.submit(fold,'old-af3',args.out/'features/old-af3',tool=args.baseline,gpu=0,family='af3')
@@ -176,7 +181,7 @@ def main():
         assert atoms(capped.with_name(capped.stem+f'_sample{k}.pdb'))==atoms(new_md.with_name(new_md.stem+f'_sample{k}.pdb'))
     report['gpu']['bounded_ensemble']=dict(samples=17,batch_sizes=[5,5,5,2],first_five_match_five_sample_run=True)
     for value in ['0','-1','abc','2.5']:
-        run('invalid-sample-cap-'+value,[binary,default,'--bundle='+str(boltz_bundle),'--family=boltz2',
+        run('invalid-sample-cap-'+value,[binary,default,'--weights='+str(boltz_bundle),'--family=boltz2',
             '--max-parallel-samples='+value],ok=False)
     save();print('Bounded sample batches passed',flush=True)
 
@@ -186,7 +191,7 @@ def main():
         if not (bad/'model.bin').exists():
             (bad/'model.bin').symlink_to((default/'model.bin').resolve())
         (bad/'model.idx').write_text((default/'model.idx').read_text()+'m batch.methodId '+value+'\n')
-        text,_=run('invalid-metadata-'+value,[binary,bad,'--bundle='+str(boltz_bundle),'--family=boltz2',
+        text,_=run('invalid-metadata-'+value,[binary,bad,'--weights='+str(boltz_bundle),'--family=boltz2',
                      '--exact','--steps=1','--recycles=0','--out='+str(args.out/'invalid.pdb')],ok=False)
         assert 'invalid Boltz-2 batch.methodId' in text
 

@@ -5,6 +5,7 @@
 #include "flash2.cuh"
 #include "globalattn.cuh"
 #include "outln.cuh"
+#include "smallmsa.cuh"
 #include "fp8msa.cuh"
 #include "fp8pair.cuh"
 
@@ -27,6 +28,10 @@ struct Trunk {
 // and the transition's second layer, bf16 GEMMs accumulating in place - read and write half; converted in before the
 // blocks and out after them (af2.cu). Set where every block's MSA path has a bf16 form: --fast, every MSA row live,
 // no template rows, 8 heads of 32 on an Ampere part
+// (a single sequence's column attention as its gated values alone, above this many residues)
+#ifndef AF2_COL_VG_L
+#define AF2_COL_VG_L 0
+#endif
 inline LF_TLS bool MSA16 = false;
 // ...and in f16 where there is no bf16 tensor core (a T4: sm_75). AF2's MSA stays below ~1,000 in magnitude (5CAJ with its
 // alignment 700, single-sequence 493, barnase-barstar 937, a 1,000-residue deep fold 518 - f16's range is 65,504), and
@@ -51,11 +56,11 @@ inline const float* pairAdvance(const float* p, size_t elems) {
 
 // ---------------------------------------------------------------- the embedder
 
-__global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-hot 20 (X as V), a zero 21st
+__global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-hot 21 (X the 21st)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * 21) return;
   int i = (int)(t / 21), c = (int)(t % 21);
-  int a = min(max(aatype[i], 0), 19);
+  int a = min(max(aatype[i], 0), 20);
   tf[t] = c == a ? 1.f : 0.f;
 }
 constexpr size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked tensor holds, on a card short of room
@@ -155,7 +160,7 @@ __global__ void msaEmbedAddK(float* __restrict__ msa, const float* __restrict__ 
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   int c = (int)(t % C), i = (int)(t / C % L);
-  int a = min(max(aatype[i], 0), 19);
+  int a = min(max(aatype[i], 0), 20);
   float v = msa[t] + bias[c];
   v += wP1d[a * C + c] + bP1d[c];
   if (t < (size_t)L * C) v += prevRowLn[t];
@@ -174,7 +179,7 @@ __global__ void embedPairK(const float* __restrict__ wLeft, const float* __restr
   int lane = threadIdx.x & 31;
   if (ij >= (size_t)L * L) return;
   int i = (int)(ij / L), j = (int)(ij % L);
-  int ai = min(max(aatype[i], 0), 19), aj = min(max(aatype[j], 0), 19);
+  int ai = min(max(aatype[i], 0), 20), aj = min(max(aatype[j], 0), 20);
   auto pb = [&](int r, int k) { int a = aatype[r] == 7 ? 1 : 3; return pos37[((size_t)r * 37 + a) * 3 + k]; };
   float d2 = 0.f;
   for (int k = 0; k < 3; ++k) { float d = pb(i, k) - pb(j, k); d2 += d * d; }
@@ -261,7 +266,7 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
     prevRowLn, (size_t)N * L, L, 256);
   // pair = left[i] + right[j] + prev_pos_linear(dgram) + LN(prev pair) + relpos
   size_t pairs = (size_t)L * L;
-  if (!prevPair && AF2_P16) { fprintf(stderr, "the in-place re-embedding has no bf16-pair form\n"); exit(1); }
+  if (!prevPair && AF2_P16) { fprintf(stderr, "the in-place re-embedding has no bf16-pair form\n"); lfExit(1); }
   WITH_PT(AF2_P16, embedPairK<PT><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(
     P(E + "left_single/weights", -1), P(E + "left_single/bias", -1),
     P(E + "right_single/weights", -1), P(E + "right_single/bias", -1),
@@ -504,7 +509,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
     // them live) in chunks, then laid out with the pair mask - no LN'd copy of the pair, no GEMM
     const half* bias;
     {
-      if (H > 16) { fprintf(stderr, "msa row attention: %d heads, the fused pair bias takes 16\n", H); exit(1); }
+      if (H > 16) { fprintf(stderr, "msa row attention: %d heads, the fused pair bias takes 16\n", H); lfExit(1); }
       int stride = (L + 7) / 8 * 8;
       const half* wb = paddedFeat2dWeight(P(R + "/feat_2d_weights", blk), 128, H);
       half* b = scratch<half>("fbias.bias", (size_t)H * L * stride);
@@ -558,11 +563,20 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
         return;
       }
-      half* xn = scratch<half>("frow.xn", rows * C);
-      layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
-                                                                                P(R + "/query_norm/offset", blk));
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-      ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+      if (BF && C == 256 && sm::on(rows)) {
+        // a single sequence's rows: the q/k/v/gate projection over the weight's columns (smallmsa.cuh)
+        half* xn = scratch<half>("frow.xn", rows * C);
+        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
+                                                                                  P(R + "/query_norm/offset", blk));
+        sm::smallGemm<256, half, sm::SM_LIN>(xn, rows, nullptr, nullptr, sm::tiled(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp),
+                                             w.qkvgBias, 4 * Wp, qkvg);
+      } else {
+        half* xn = scratch<half>("frow.xn", rows * C);
+        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
+                                                                                  P(R + "/query_norm/offset", blk));
+        ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+      }
       if (!t.msaOnes) {
         half* oh = scratch<half>("fatt.o", rows * Wp);
         flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
@@ -646,7 +660,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
                                                                               P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
       const std::string ln = S + "msa_transition/input_layer_norm";
       const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }));
-      if (L > 262 && rowsN == 1 && t.msaOnes && emit) {
+      if (L > AF2_COL_VG_L && rowsN == 1 && t.msaOnes && emit) {
         half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
         f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
@@ -658,7 +672,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
       f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
       if (!t.msaOnes) {
-        float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
+        float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
         if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
         const half* zbias = zeroBias(w.H, rowsN, stride);
         half* oh = scratch<half>("fatt.o", rows * Wp);
@@ -691,8 +705,22 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(A + "/query_norm/scale", blk),
                                                                                 P(A + "/query_norm/offset", blk));
     const std::string ln = S + "msa_transition/input_layer_norm";
-    if (L > 262 && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+    if (L > AF2_COL_VG_L && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
+      if (C == 256 && Wp == 256 && sm::on(rows)) {
+        // a few rows: the gate applied in the value-and-gate kernel (a tile holds a channel's value and gate), the
+        // output projection over the weight's columns, then the transition's LayerNorm - where outLn16K streamed the
+        // 128 KB weight through each 16-row block in eight stages
+        const std::string key = A + "#" + std::to_string(blk);
+        sm::smallGemm<256, half, sm::SM_GATE>(xn, rows, nullptr, nullptr, sm::tiledVg(key + "/vgt", attnVgWeight(w, C), C, Wp),
+                                              w.qkvgBias + 2 * Wp, 2 * Wp, vg);
+        sm::smallGemm<256, half, sm::SM_ADD>(vg, rows, nullptr, nullptr, sm::tiled(key + "/out", w.out, Wp, C),
+                                             P(A + "/attention/output_b", blk), C, m16);
+        half* xt = scratch<half>(sm::SM_TR_LN, rows * C);
+        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xt, rows, P(ln + "/scale", blk), P(ln + "/offset", blk));
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+        return;
+      }
       ltGemm(xn, attnVgWeight(w, C), vg, true, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f);
       B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
@@ -703,7 +731,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
     ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
     if (!t.msaOnes) {
-      float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
+      float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
       if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
       const half* zbias = zeroBias(w.H, rowsN, stride);
       half* oh = scratch<half>("fatt.o", rows * Wp);
@@ -737,7 +765,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
   if (FAST) {
     const float* mt = nullptr;
     if (!t.msaOnes) {
-      float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
+      float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
       if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
       mt = m;
     }
@@ -769,13 +797,13 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   layerNorm(tr, xn, rows, C, A + "/query_norm", blk);
   float* avg = scratch<float>("gcol.avg", (size_t)L * Wd);
   size_t smem = (size_t)(C + Wd + H * rowsN + 2 * rowsN * D) * 4;
-  if (fitsSmem(smem) || H != 8 || D != 8) {
+  if ((fitsSmem(smem) && smem <= 160 * 1024) || H != 8 || D != 8) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((globalAttentionK), std::min<size_t>(160 * 1024, smemLimit())); attr = true; }
-    if (!fitsSmem(smem) || smem > 160 * 1024) { fprintf(stderr, "global attention: %d sequences do not fit one block\n", rowsN); exit(1); }
+    if (!fitsSmem(smem) || smem > 160 * 1024) { fprintf(stderr, "global attention: %d sequences do not fit one block\n", rowsN); lfExit(1); }
     globalAttentionK<<<L, 256, smem, STREAM>>>(xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk),
                                                P(A + "/attention/value_w", blk), avg, rowsN, C, H, D);
-  } else {     // a device with less shared memory (a T4): the streamed form
+  } else {     // more rows than one block holds: the streamed form
     globalAttentionStreamK<8, 8><<<L, 256, (size_t)(C + Wd + 8 * H * (D + 2)) * 4, STREAM>>>(
       xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk), P(A + "/attention/value_w", blk), avg, rowsN, C);
   }
@@ -787,6 +815,7 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   gemm(gated, P(A + "/attention/output_w", blk), out, rows, Wd, C);
   addBiasSwapInto(msa, out, P(A + "/attention/output_b", blk), rowsN, L, C, true);
 }
+
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
@@ -795,6 +824,10 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
   if (FAST && C == 128 && f8p::transition8(T + "#" + std::to_string(blk), x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                            PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                            P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+    return;
+  if (FAST && transitionSets<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                             PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                             P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
   if (FAST && fusedTransitionRaw<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
@@ -848,6 +881,24 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
           f8m::gemm(mid8, w2, x16 + r0 * C, CUDA_R_16BF, r, I, C, P(T + "/transition2/bias", blk), false, 1.f, 1.f / f8m::MID_SCALE);
         }
         return;
+      }
+      if constexpr (BF) {
+        if (I == 1024 && sm::on(rows)) {
+          // a single sequence's rows: two kernels over the weights' columns (smallmsa.cuh), the LayerNorm in the first
+          // where no kernel before emitted it, the bias and ReLU in it, the second's bias and the residual in the second
+          const void* emitted = takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
+          const bool emittedHalf = emitted && emitted == (const void*)scratch<half>(sm::SM_TR_LN, rows * C);
+          half* h = scratch<half>("ftr.smh", rows * (size_t)I);
+          const std::string key = T + "#" + std::to_string(blk);
+          const half* w1 = sm::tiled(key + "/w1", PH(T + "/transition1/weights", blk), C, I);
+          if (emittedHalf) sm::smallGemm<256, half, sm::SM_RELU>((const half*)emitted, rows, nullptr, nullptr, w1, P(T + "/transition1/bias", blk), I, h);
+          else if (emitted) sm::smallGemm<256, B16, sm::SM_RELU>((const B16*)emitted, rows, nullptr, nullptr, w1, P(T + "/transition1/bias", blk), I, h);
+          else sm::smallGemm<256, B16, sm::SM_RELU>(x16, rows, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                                                   w1, P(T + "/transition1/bias", blk), I, h);
+          sm::smallGemm<1024, half, sm::SM_ADD>(h, rows, nullptr, nullptr, sm::tiled(key + "/w2", PH(T + "/transition2/weights", blk), I, C),
+                                                P(T + "/transition2/bias", blk), C, x16);
+          return;
+        }
       }
       B16* xh = scratch<B16>("ftr.xn16", chunk * C);
       B16* mh;
@@ -1086,6 +1137,101 @@ inline std::pair<const half*, const float*> opmWeights(const std::string& Op, in
   }
   return {it->second.wt, it->second.bias};
 }
+// ---- a single sequence's outer product mean, its second GEMM and the add in one kernel. With one unmasked MSA row the
+// update is pair[i][j] += inv * (sum_d left[i][d] T[d][j] + b), T = W right (the batched GEMM above): K is 32, so the
+// work is the pair's read and write. cuBLASLt's bf16 GEMM into the bf16 pair needs both f16 operands split in two
+// (K 136) to keep their bits and picks a one-stage 256 x 128 tile for it; here the f16 operands feed the MMAs as they
+// are, the 16 x 128 outputs accumulate in f32 and the residual is added in f32. A block is 16 * WARPS rows i of
+// one column j (the 32 x 128 weight tile T[.][j]) for JB columns in turn.
+template <int WARPS, int JB>
+__global__ void __launch_bounds__(WARPS * 32) opmUpdate1K(const half* __restrict__ left, const half* __restrict__ T,
+    __nv_bfloat16* __restrict__ pair, const float* __restrict__ ob, float inv, int L) {
+  constexpr int C = 128, WD = 32, R = 16 * WARPS, NTH = 32 * WARPS, LDX = WD + 8, LDW = C + 8, KS = WD / 16, NT = C / 8;
+  constexpr int LDY = C / 2 + 4;
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* Ws = (half*)smem; half* Xs = Ws + WD * LDW;
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  float* Ys = reinterpret_cast<float*>(Xs + R * LDX) + warp * 16 * LDY;
+  const int i0 = (int)blockIdx.x * R, j0 = (int)blockIdx.y * JB;
+  {
+    const int r0_ = (int)threadIdx.x / (WD / 8), c0 = ((int)threadIdx.x % (WD / 8)) * 8;
+#pragma unroll
+    for (int it = 0; it < R * (WD / 8) / NTH; ++it) {
+      int r = r0_ + it * (NTH / (WD / 8)), i = i0 + r;
+      cpAsync16(Xs + r * LDX + c0, left + (size_t)(i < L ? i : 0) * WD + c0, i < L);
+    }
+  }
+  constexpr int EP = 16 * (C / 2) / 4 / 32, LPR = 32 / (C / 8);
+  const int rl0 = lane / (C / 8), cl0 = (lane % (C / 8)) * 4;
+  float4 b4[2];
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) b4[hh] = *reinterpret_cast<const float4*>(ob + hh * (C / 2) + cl0);
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  for (int jj = 0; jj < JB; ++jj) {
+    const int j = j0 + jj;
+    if (j >= L) break;
+    if (jj) __syncthreads();
+    {
+      const int k0 = (int)threadIdx.x / (C / 8), c0 = ((int)threadIdx.x % (C / 8)) * 8;
+#pragma unroll
+      for (int it = 0; it < WD * (C / 8) / NTH; ++it) {
+        int k = k0 + it * (NTH / (C / 8));
+        cpAsync16(Ws + k * LDW + c0, T + ((size_t)k * L + j) * C + c0, true);
+      }
+    }
+    cpCommit();
+    uint2 pv[2][EP];
+#pragma unroll
+    for (int i = 0; i < EP; ++i) {
+      int ii = i0 + warp * 16 + i * LPR + rl0;
+      if (ii < L) {
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh)
+          pv[hh][i] = *reinterpret_cast<const uint2*>(pair + ((size_t)ii * L + j) * C + hh * (C / 2) + cl0);
+      }
+    }
+    cpWait<0>();
+    __syncthreads();
+    float acc[NT][4] = {};
+    uint32_t xa[KS][4], f[2][4];
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+    ldsm4t(f[0], Ws + kl * LDW + cl);
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+      for (int et = 0; et < NT; et += 2) {
+        const int cur = (et >> 1) & 1;
+        if (et + 2 < NT) ldsm4t(f[cur ^ 1], Ws + (ks * 16 + kl) * LDW + (et + 2) * 8 + cl);
+        else if (ks + 1 < KS) ldsm4t(f[cur ^ 1], Ws + ((ks + 1) * 16 + kl) * LDW + cl);
+        mma16816(acc[et], xa[ks], f[cur][0], f[cur][1]); mma16816(acc[et + 1], xa[ks], f[cur][2], f[cur][3]);
+      }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+      for (int e8 = 0; e8 < NT / 2; ++e8) {
+        int et = hh * (NT / 2) + e8, c = e8 * 8 + tig * 2;
+        *reinterpret_cast<float2*>(Ys + g * LDY + c) = make_float2(acc[et][0], acc[et][1]);
+        *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[et][2], acc[et][3]);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < EP; ++i) {
+        int rl = i * LPR + rl0, ii = i0 + warp * 16 + rl;
+        if (ii >= L) continue;
+        float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0);
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].y));
+        float4 v = make_float4(lo.x + inv * (a4.x + b4[hh].x), lo.y + inv * (a4.y + b4[hh].y), hi.x + inv * (a4.z + b4[hh].z), hi.y + inv * (a4.w + b4[hh].w));
+        pairSt4<__nv_bfloat16>(reinterpret_cast<float*>(pair), ((size_t)ii * L + j) * C + hh * (C / 2) + cl0, v);
+      }
+      __syncwarp();
+    }
+  }
+}
+template <int WARPS, int JB> constexpr size_t opmUpdate1Smem() { return (size_t)32 * 136 * 2 + (size_t)16 * WARPS * 40 * 2 + (size_t)WARPS * 16 * 68 * 4; }
+constexpr int OPM1_WARPS = 4, OPM1_JB = 1;   // (2 or 4 warps and 1, 2 or 4 columns a block: level at 68, 261 and 522 residues)
+
 inline void outerProductMean(Trunk& t, const std::string& S, int blk, const float* msa, int rowsN, int C,
                              const float* msaMask) {
   int L = t.L; size_t rows = (size_t)rowsN * L; const int O = 32;
@@ -1102,7 +1248,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     // 5CAJ with its 7,907-row alignment 1382 -> 1354 ms of GPU a fold, 0.014 A. (The same kernel for the row
     // attention's q/k/v/gate, 1024 columns, loses - 130 ms against the LN's 31 and cuBLAS's 80: its two-tile warps
     // reach ~100 TFLOP/s where cuBLAS reaches 167, the transition's note below found the same)
-    if (C != 256 && C != 64) { fprintf(stderr, "outer product mean: %d MSA channels (AlphaFold 2's are 256 and 64)\n", C); exit(1); }
+    if (C != 256 && C != 64) { fprintf(stderr, "outer product mean: %d MSA channels (AlphaFold 2's are 256 and 64)\n", C); lfExit(1); }
     auto ow = opmWeights(Op, blk, C, O);
     const float *s0 = P(Op + "/layer_norm_input/scale", blk), *o0 = P(Op + "/layer_norm_input/offset", blk);
     const float* msk = ones ? nullptr : msaMask;
@@ -1114,7 +1260,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     float* norm = nullptr;
     if (!ones) {
       if (AF2_TIGHT) {
-        norm = scratch<float>("opm.norm", (size_t)L * L);
+        norm = scratch<float>("fopm.norm", (size_t)L * L);     // (its operands' family, so never in one of their slots)
         CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, L, L, rowsN, &one, msaMask, L, msaMask, L, &zero, norm, L));
       } else {
         norm = scratch<float>(isMsa ? "mask.normMsa" : "mask.normExtra", (size_t)L * L);
@@ -1134,6 +1280,13 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const float inv = ones ? 1.f / (1e-3f + (float)rowsN) : 1.f;
       int K = O * rowsN;
+      if (ones && PAIR16 && rowsN == 1) {
+        constexpr int R1 = 16 * OPM1_WARPS;
+        opmUpdate1K<OPM1_WARPS, OPM1_JB><<<dim3((unsigned)((L + R1 - 1) / R1), (unsigned)((L + OPM1_JB - 1) / OPM1_JB)), 32 * OPM1_WARPS,
+                                          opmUpdate1Smem<OPM1_WARPS, OPM1_JB>(), STREAM>>>(
+          lt, T, reinterpret_cast<__nv_bfloat16*>(t.pair), P(Op + "/output_b", blk), inv, L);
+        return;
+      }
       if (ones && PAIR16 && rowsN <= 4) {
         int Ka = 4 * K + 8;
         size_t M = (size_t)L * 128;
@@ -1370,6 +1523,9 @@ triSplitK(const float* __restrict__ proj, const float* __restrict__ gate, const 
   }
 }
 #include "../../af3/src/triblocked.cuh"
+#ifndef AF2_WIDE_L
+#define AF2_WIDE_L 113
+#endif
 // one operand's [projection | gate] (C, 2C) f16 and its 2C bias, side 0 = a (the first C columns), 1 = b
 __global__ void operand2K(const float* proj, const float* gate, const float* pb, const float* gb, half* w, float* bias,
                           int C, int side) {
@@ -1462,7 +1618,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     if (!roomFor(5 * plane * C * 2, TRI_FAST_HELD)) {
       releaseScratch({ "ftri." });
       needF32Pair("af2 blocked triangle");
-      if (C == 128 && af2Wide128() && L >= 80 &&
+      if (C == 128 && af2Wide128() && L >= AF2_WIDE_L &&
           fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8)))
         triangleBlockedFused2(pair, pairOnes ? nullptr : pairMask, L, C, T, blk, outgoing);
       else triangleBlocked2(pair, pairMask, L, C, T, blk, outgoing);
@@ -1476,7 +1632,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   // 🔴 ON AN SM WITH AN A100's SHARED MEMORY, af3's streaming kernels as AF3 runs them at 128 channels: the input
   // kernel at two row tiles a warp (biased), a bf16 contraction, and the output kernel streaming its weight 16 columns
   // a stage with the bias in its epilogue - where the narrow output kernel holds the whole weight at one block an SM.
-  if (FAST && C == 128 && af2Wide128() && L >= 80 && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+  if (FAST && C == 128 && af2Wide128() && L >= AF2_WIDE_L && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     const half* wt = w.wt;
@@ -1512,6 +1668,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
     const size_t smem = triIn256Smem<__nv_bfloat16>(128, 8);
+    if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias))
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((triIn256K<128, 4, __nv_bfloat16, 1, true, PT, 2>), (int)smem); attr = true; }
@@ -1553,20 +1710,23 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
-    triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
-                                  w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
+    if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
+      triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
+                                    w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
-    triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                   PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp,
-                                   plane);
+    if (!triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                    PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp, plane))
+      triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                     PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp,
+                                     plane);
     return;
   }
   // a T4, where neither fused form above fits (the output kernel holds the whole 128 x 128 weight, 71 KB):
   // af3's streaming triangle kernels at 128 channels, biased, the weight 16 columns a stage, MT=2 (two 16-row
   // tiles a warp, 128 rows a block; XROUNDS=2 -> 25.0 KB, 2 blocks/SM in 64 KB), and the contraction f16
   // into f32 (no bf16 MMA there) cleanly into triangleOutRun (32.0 KB, 2 blocks/SM in 64 KB)
-  if (FAST && C == 128 && L >= 80 &&
+  if (FAST && C == 128 && L >= AF2_WIDE_L &&
       fitsSmem(std::max(triIn256Smem<half>(128, 4, 2, 2), triangleOutSmem<128, 4, float, 32, float>()))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
@@ -1779,7 +1939,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
     if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
-      gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
+      if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
+        gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
     if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
@@ -1789,7 +1950,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // pair - on Colab's RTX PRO 6000 54 calls of cublasLt's globalKernel a 2,500-residue pass, and timing its other
     // candidates found none without it)
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair, false, pairs, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, pair, L, 0, pairs, tr);
+    else gridOutRaw<C>(o, w.out, ob, pair, L, 0, pairs, tr, true, true);
     return;
   }
   {   // the bias, all of it before any row is attended (and before any is written): LN + the 16-column
@@ -1811,7 +1972,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     if (f8) flash8Run(qkvg, kv8, kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, pair, L, b0 * L, rows, tr);
+    else gridOutRaw<C>(o, w.out, ob, pair, L, b0 * L, rows, tr, true, true);
   }
 }
 inline void triangleAttention(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
@@ -1960,7 +2121,7 @@ inline bool af2Pair16Ok(int L) {
   static const int major = ccMajor();
   if (major < 8 || !FAST || shortPair((size_t)L * L, 128)) return false;
   bool tri = triFusedFits<__nv_bfloat16>() ||
-             (L >= 80 && fitsSmem(std::max(triIn256Smem<half>(128, 8), triangleOutSmem<128, 4, float, 32, float>())));
+             (L >= AF2_WIDE_L && fitsSmem(std::max(triIn256Smem<half>(128, 8), triangleOutSmem<128, 4, float, 32, float>())));
   if (!tri || !gridFusedFits()) return false;
   for (const char* S : { "evoformer/extra_msa_stack/", "evoformer/evoformer_iteration/" }) {
     for (const char* A : { "triangle_attention_starting_node", "triangle_attention_ending_node" }) {

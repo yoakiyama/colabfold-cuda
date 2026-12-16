@@ -1358,11 +1358,1025 @@ The passes, counted (DHFR AllBonds; the worst constraint's log10 after each, ave
   tolerance, not at rounding. Extrapolated from two steps: no better.
 What is left is the angles' thermal motion about K's (0.2 a pass), which no K built once can know.
 
-Limits. A component's corrections must fit one block's shared memory (12 bytes an atom, 16 a constraint: ~5,800 atoms
-under AllBonds on sm_80's 163 KB, ~5,000 under HAngles): a larger one - a protein past ~370 residues in one chain -
-is OmmNotNative, OpenMM's kernel stepping the context as before. NoseHoover with such components raises. Not tried: the atoms in and out as kernels over every SM
-(~15 us of 270), half-floats in shared memory (a component of ~8,000 atoms).
+A component past a block (2026-11-26). A block's shared memory holds ~5,800 atoms under AllBonds (12 bytes an atom,
+16 a constraint, of sm_80's 163 KB): a chain past ~370 residues did not fit and went to OpenMM's kernel. Now it is
+ommGrid*: the same passes, each loop a kernel over every SM (a kernel's end the barrier), the vectors in device memory
+and kept a constraint - the multiplier and F = S lam B in double, an atom's correction gathered from its constraints'
+where it is wanted (so no float correction to fold back: it converges to 1e-13).
+- A graph has no branch: a solve is P residual-and-pass pairs, each returning at once when the solve is done. With
+  P = 24: DHFR AllBonds 310 ns/day (the block 547, OpenMM's 372 in that harness) - the kernels that only return are
+  1.35 us each and there were 82 a step, 110 us, against 88 for the 16 that work.
+- P what the solves need (6 for the velocities, 5 for the positions, more for a tolerance under 1e-5), then one
+  kernel, a block, that finishes a solve the pairs did not - pass after pass behind barriers, no count to run out
+  of; and P raised by two when that kernel ran in more than a tenth of a call's steps (the graphs captured again).
+  DHFR, 30,000 steps: AllBonds 638 (block 626), JAC 652 (604), tolerance 1e-7 528 (475), double 437 (411), HAngles
+  at 4 fs 918 (955).
+- Many components: Cellulose AllBonds 86 on the grid, 123 in blocks - blocks finish each when it is done, the grid's
+  components all take the passes the worst needs. So the default (constraint_kernel='auto') is a block where the
+  component fits one, the grid where not; 'block' and 'grid' ask for one.
+- STMV AllBonds: its RNA is one component of 30,327 atoms (and 60 capsid chains of 2,266). Verlet over 100 steps
+  2.4-2.6e-6 nm from OpenMM's (OpenMM twice 1.8-1.9e-6); 39 ns/day with everything on the grid, 48 with the capsid
+  chains in blocks and the RNA on the grid (the default), against 31 with OpenMM's integrator (HBonds: 58).
+- A test that was not one: ApoA1's 162 components joined into one by a constraint between each and the next - rods
+  nanometres long with no angle term. OpenMM's applyConstraints returns NaN on it and omm's diverges. (And the NaN
+  positions were an illegal address in the force's setup - a column index from one: now its message.)
+NoseHoover with such components (2026-11-26): the two phases ommIntegrate has. The block kernel takes the phase (1: to
+the velocities' constraints, their kinetic energy into the chain's bins, the velocities, positions and directions
+kept in its arrays; 2: the rest, scaled by the chain's factor), the grid's kernels split where they already were (an
+ommGridKE between the velocities' solve and the chain). OpenMM's NoseHooverIntegrator's positions over 100 steps to
+rounding (6-8e-7 nm, OpenMM twice 5-6e-7); DHFR AllBonds 596 (block) / 662 (grid) ns/day, HAngles 549 / 624, against
+303 and 286 with OpenMM's own over omm's force. Not tried: the atoms in and out of the block kernel as kernels over
+every SM (~15 us of 270); CUDA's conditional graph nodes (a while loop in the graph: no P, no tail; CUDA 12.4).
 
 Not ours to speed up: OpenMM builds its own CCMA matrix when the Context is made, whatever integrator steps it - 49 s
 on ApoA1 with HAngles (1.5 s with AllBonds), 13 s on Cellulose AllBonds, the same with its own integrator. And STMV
 with HAngles spends over ten minutes in app.AmberPrmtopFile.createSystem (Python) before any of this: not run.
+
+## The barostat's move on the device (2026-11-25)
+
+NPT was the slowest common ensemble against NVT (DHFR 1133 ns/day for 1543) and against cuPotential's own barostat
+(1312): OpenMM's MonteCarloBarostat asks for two energies around its scaling, on the host, with a list rebuilt for
+the trial box and again for a rejected move - ~1130 us a move, most of it waiting. Now the move is kernels in the
+integrator's graphs (OmmBarostat.cuh; `barostat='device'`, the default; `'openmm'`: the old way), ns/day:
+
+| NPT, MonteCarloBarostat every 25 steps | OpenMM's moves | on the device | cuPotential, its barostat |
+|---|---:|---:|---:|
+| DHFR | 1133 | 1402 | 1312 |
+| ApoA1 | 435 | 498 | 465 |
+| Cellulose | 117.1 | 128.8 | 131.6 |
+| STMV | 48.3 | 53.4 | 51.1 |
+
+What a step that moves does (the 25th since the last): the forces as ever but with omm's energy and the list rebuilt
+whatever the drift (evaluate's beforeOut; no overflow atoms - their path has no energy); then, before the forces go
+out to OpenMM's buffer: the volume change drawn (Philox, the barostat's seed), the molecules' centres summed, the
+engine's forces and influence function saved, the trial's positions written into the engine's system-order array
+(each atom by its molecule's centre times s - 1), the box's constants written where the kernels read them (a kernel
+writes PC, MC, IC through their symbols' addresses: a later kernel of the same graph reads it), the influence function
+for the trial box, the gather, pairs and mesh again with energy, the choice; rejected, the box, the forces and the
+influence function go back; accepted, OpenMM's positions are scaled after its bonded kernel has read them, and the
+next step's relist flag is set. The bonded terms are not evaluated at the trial: each is inside a molecule, which
+moves rigidly (so no CustomExternalForce, and no virtual sites yet).
+- The list is not rebuilt for the trial. A pair's distance changes by |s - 1| (r + rho_i + rho_j) at most (rho: an
+  atom's distance from its molecule's centre) and the list holds pairs to the cutoff plus both half skins, built at
+  these positions a moment before: each atom needs |s - 1| (reach / 2 + rho) under 0.9 of its half skin. A trial past
+  that is not taken and the largest change cut by a tenth, said once (never seen: DHFR's protein allows 1.5% in
+  length, a move is ~0.03%). The earlier kept-list attempt failed on keeping the list through later steps; here
+  the step after an accepted move relists (a flag kernel beside ommIn), so nothing measures drift across the change.
+- The host reads the device's box every fourth graph (and before a direct step, and at a call's end): until then the
+  context's box is behind the device's, which nothing reads between graphs (OpenMM reorders atoms, by the host's box,
+  only with a cutoff of its own utilities - then every graph). setBox(deviceHas) moves the engine's mirrors alone.
+- Right: the last move's dE as the device had it against a second context's energies at the two states, 0.01-0.04
+  kJ/mol in mixed precision on DHFR (LJPME, a 1e-5 tolerance, a reaction field, the dodecahedron and octahedron) and
+  0.0000 in double; ApoA1 0.12 against a double-precision context and 0.01 against a mixed one - the float kernels'
+  own difference from the double ones, not the move's (the pair energy's per-thread sum in double changed nothing).
+  Positions 42 steps on, a move at the 30th, against a run with no barostat stepped to there, scaled by hand and
+  stepped on: 1.5-2.4e-6 nm accepted or rejected (control 1.2-2.1e-6; 1e-12 in double; AllBonds, HAngles, NoseHoover,
+  LJPME, the dodecahedron). Density over 400 ps of DHFR: 1023.16 +- 0.23 and 1023.24 +- 0.32 kg/m^3; OpenMM's moves
+  under omm's integrator 1022.62 +- 0.35 and 1023.15 +- 0.23; OpenMM's integrator 1023.36 +- 0.43; 28-33% accepted.
+- A move step on DHFR is ~360 us for a plain step's 100 (nsys): the relist 98, the two evaluations with energy (the
+  pair kernel 63-67 each for ~45), the trial's mesh ~65, the influence function 15. Taken on the way: the centres by
+  warps (a molecule's lanes summed by prefix sums, one atomic a run: the protein's 2,489 atomics on three addresses
+  were 18 us, now 3.5); the influence function over a quarter of a rectangular box's wavevectors, mirrored, and each
+  wavevector's 48-point quadrature across 8 lanes (one thread a wavevector was a 42 us chain however few there were:
+  14.6); a conditional relist after an accepted move where a re-sort after every move was (1338 -> 1396); the host's
+  read-back every fourth graph and its mirrors without the influence kernel (-> 1402-1413).
+- Found by the test: the count to the next move began a step late on a new context (the force's engine is not there
+  at the first step to say it takes the moves), so a move came on the 31st step, not the 30th.
+- A call of fewer than four steps is taken directly, and a move needs a graph: a due move makes the call's steps a
+  graph whatever their number (130 calls of one step: 5 moves).
+- The anisotropic and membrane barostats the same way (after: OpenMM 8.4's Impls read from its source - the axis
+  loop, lengthScale = V'/V along one axis or its root along x and y, the volume kept by z, dA, the largest change
+  and the counts an axis, every vector's components scaled by their axes; and MonteCarloBarostat's cap is 0.3 of the
+  volume before the move, which the first version had as the volume after an accepted one). DHFR 1397 and 1398
+  ns/day against 1142 and 1145 with OpenMM's moves; density over 300 ps 1023.91 +- 0.43 against 1023.53 +- 0.65
+  (anisotropic), 1022.45 +- 0.70 against 1023.24 +- 0.53 (membrane). A one-axis move's first tries - 1% of the
+  volume in one length - are past the skins for DHFR's protein: 2-5 not taken in 6,000, the largest cut to fit.
+  test_integrator's barostat-move holds six configurations' scales, dA and choice to OpenMM's rule (no move of w <=
+  0 rejected, none over 30 kT accepted) beside the energies.
+- Virtual sites (after): a site is in its molecule and moves with it, and OpenMM spreads a site's force by its
+  molecule's own geometry, which a rigid move keeps - so the same move, through the force's other branch (with sites
+  its kernels are on OpenMM's stream). A TIP4P-Ew box of 28,496 particles: 1179 ns/day against 966 with OpenMM's
+  moves (NVT 1270); density over 200 ps 994.32 +- 0.51 against 994.40 +- 0.30; dE within 0.02 kJ/mol.
+- The flexible barostat (after; OpenMM 8.4's Impl and its kernel read): six draws move the box's elements by up to a
+  length (0.01 V^(1/3) at first), the molecules' centres are scaled by the diagonal's ratios alone, and w = dE + P dV
+  - (N - 2) kT ln(V'/V) - kT ln(a_x'^2 b_y' / a_x^2 b_y). The shear moves no atom, so a pair across a face changes by
+  it: half of it an atom is added to what the skins must cover; a trial that leaves reduced form is not taken (its
+  images are the list's). boxConsts sets PC.tric. DHFR 1427 ns/day against 1009; density over 300 ps 1017.16 +- 0.32
+  against 1017.12 +- 0.89 (both still settling: its first changes are 0.06 nm an element, none accepted - by either -
+  until it has cut them); dE within 0.07 kJ/mol at triclinic trial boxes. (OpenMM takes a triclinic box only in a
+  context whose System has this barostat: the test's reference is the same System, its barostat's frequency 0.)
+Not done: the overflow atoms' path with energy at a move step (sized again: an atom near its half skin fails the
+trial's criterion, so nearly every move step would relist anyway); the barostat's adapted step in a checkpoint.
+
+## A plain step on DHFR, laid out (2026-11-25)
+
+Where a 100 us step goes (nsys, graph nodes; plain steps' medians): the momentum's bins 0-2.5 us, OpenMM's buffers
+cleared to 4.7, positions in to 8.1, the gather to 10.9, the relist's four kernels returning at once to 21, the pairs
+21.8-79.4, the mesh beside them (the spread 11-32, then its transforms and interpolation in the gaps the pairs leave,
+done at 82), the forces out at 85, the step kernel to 98.6.
+- **Taken: omm's force starts from the end of the step before** (OmmShared's evPrev), not from OpenMM's stream as the
+  force is called - behind the momentum kernel and OpenMM's clear, which only the forces' way out needs (evaluate's
+  waitOut). From a graph's second step on; the first joins the capture as before. Against the commit before, one
+  sitting: DHFR 1491 -> 1525 ns/day, ApoA1 536 -> 541, Cellulose 138.5 -> 138.5.
+- **Measured and not taken: the pairs beside the relist's kernels.** The pair kernel launched twice, gated on the
+  relist flag - at once, running when the flag is clear, and after the relist's kernels, running when it is set - so
+  the nine steps in ten with no relist do not wait for four early exits. The pairs then started at 9.4 us, not 21.8,
+  and the step was no shorter (1528 -> 1535, inside the noise): they ended at 71.8 for 79.4 and the mesh at 78.4 for
+  82 - the device is full while the pairs run (their blocks hold every SM's registers), so the mesh's small kernels
+  wait for blocks to finish either way, and a step is its kernels' work, not their order. What is left on a system
+  this size is work: the step kernel alone at the end (13.7 us, 2.6 warps an SM: its own chain of double
+  arithmetic), the spread (21), OpenMM's bonded kernel (27 beside the pairs).
+
+## A run's start (2026-11-25)
+
+Timed from the import to the 200th step, omm's force and integrator against stock: nothing of omm's own is slow
+(its engine ~0.6 s on STMV) but one line was - `omm_openmm.NonbondedForce(nb)`: DHFR 0.33 s, ApoA1 2.0, Cellulose
+8.6, STMV 19.4. It wrote the NonbondedForce as XML in Python, changed the type and read it back: every particle and
+exception through text, twice. Now the node handed to the XmlSerializer carries the force's address (ommFrom) and
+omm's settings, and the plugin's proxy copies the force in C++: STMV 0.08 s, Cellulose 0.06. A serialized
+OmmNonbondedForce is the whole force as before (test_parity's serialize). What is left of a start is OpenMM's:
+createSystem (STMV 36 s, in Python) and setPositions (4 s).
+
+## What was left, each taken up (2026-11-25)
+
+- **A crash in d3ac702, fixed.** The step's-end event (evPrev) was made once in OmmShared, which is kept by the
+  CudaContext's address and outlives it: a later context at the same address recorded a dead context's event - a
+  segmentation fault in test_integrator's 35th case, not in the cases run alone. The event is the integrator kernel's
+  now, published to the shared record at each captured step.
+- **The forces' way out folded into the step kernel** (no ommOut: ommIntegrate reads each atom's share from the
+  engine's slots): DHFR 1525 -> 1537, ApoA1 541 -> 539, Cellulose 138.5 -> 138.8. Under 1%: not taken.
+- **The step kernel's chain.** ncu on omm-md's stepUnits (the same kernel; ncu will not run OpenMM): 2,024
+  instructions a warp, a warp eligible on 12% of cycles, 2.3 warps an SM - a unit's work is one dependent chain of
+  double arithmetic (the noise alone 2.3 of 13.7 us, timed by removing it). A lane an atom, not a unit, would shorten
+  the per-atom parts (~3 us of a 95 us DHFR step) and cost a large system a third more lanes where the kernel is bound
+  by the bytes it moves: not written.
+- **The list at 4 fs (Cellulose 260 against cuPotential's 297).** The re-sort every 25 or 100 steps for 50: 257 and
+  258 for 260. Group sizes of 4 and 16 were measured before (both worse). Sized and not written:
+  - a relist of only the atoms past their half skins (a pair can be missing only if one of its atoms is past): every
+    atom passes within a re-sort's 50 steps, 1-2% of them a step, each in a different group - 8-15% of the groups
+    rebuilt every step is the full relist's cost again; and appending such an atom to other groups' lists needs "is it
+    there already", which the references alone do not say once lists have been appended to (a scan of 340 entries a
+    candidate group: more than the relist).
+  - light relists filtering the old list and a shell kept beside it, a full build every third: ~19% of the list's work
+    (~2% of a step at 2 fs) for gathers where the build reads runs.
+  - the build's 8 distance tests behind one test against a central atom: ~10% of the atom phase.
+  What a tie at 4 fs needs is list work of ~116 us a step for 153; none of these reaches it.
+- **OpenMM's own start-up.** A Context with HAngles (49 s on ApoA1): IntegrationUtilities builds a
+  ReferenceCCMAAlgorithm over every constraint that is not a water's or a lone X-H star's - 101,114 on ApoA1 - which
+  inverts the coupling matrix a column at a time against a dense right-hand side: quadratic in their number, though
+  the matrix is thousands of 3-6 constraint blocks. It is built in the CudaContext for the Context's own System, before
+  any integrator's kernel: a plugin has no way in, and taking the constraints out of the System would change what
+  OpenMM reports and minimises (its degrees of freedom; a constrained bond has no force term). The fix is OpenMM's:
+  invert a connected component at a time. createSystem (STMV 36 s) is OpenMM's Python reader.
+
+## The list at 4 fs: two designs built, neither kept (2026-11-25)
+
+Cellulose, hydrogens 1.5 amu, 4 fs, omm-md at skins 0.088 / 0.12 and 4096 overflow atoms: 1265 us a step (273 ns/day;
+cuPotential 297). By step (nsys): plain 1065 us (24% of steps), with overflow atoms 1105 (56%), with a relist 2003
+(20%: every fifth) - the list 188 us a step, the overflow atoms 22. By instructions (ncu, a window of steps): the pair
+kernel 273M warp instructions a step (65%), a relist 350M (64M a step, 15%), the spread 31M, the interpolation 22M,
+the step kernel 9M, the bonded terms 7M.
+
+- **Two lists** (an outer list with wider half skins - each atom's plus a slack - built from the columns only when
+  enough atoms are past their slack; the pair kernel's list pruned from it, no search, at each relist flag; an atom
+  past its slack at a prune an overflow atom until the next outer build). Written whole in a scratch copy (outerCount,
+  pruneLists, recordRefLatch; --check 3.4e-7 against a fresh list). A prune of today's list is 253 us for a build's
+  917, and a build at skins 0.25 / 0.30 only 1137 - which is what suggested it. But for the outer list to last 25-50
+  steps its slack must be 0.12-0.15 nm (fewer than a quarter of the cap past it), its skins 0.39 / 0.48, and then it
+  holds 2-3 times the inner list and a prune is 658 us where a build is 950; the atoms past their slack are overflow
+  atoms on every step besides. Cellulose at 4 fs: 1280 us a step with the outer list built every 50 steps, 1300 at
+  25, 1312-1322 at 12-17, against 1265 with one list. DHFR 117-121 for 103. The earlier sizing ("the outer list's
+  entries are the build's candidates") was right.
+- **The list in two runs by Lennard-Jones** (the atoms with a term first, the build partitioning as it writes; the
+  pair kernel's passes past them without the LJ arithmetic). LJ is 27% of the pair kernel's instructions (it without
+  any: 271M -> 198M, 866 -> 786 us alone), and half of Cellulose's entries are water hydrogens. Built: forces and
+  energy unchanged, the kernel's instructions 266M -> 238M - and its time 856 -> 932 us, a step on DHFR 104 -> 117.
+  A pass's 32 atoms are no longer neighbours in the slots (every third slot, the oxygens): three times the cache
+  lines for its gathers and its force atomics, and warps with nothing eligible 33% -> 45% of cycles. The kernel answers
+  to the lines it touches more than to its instructions.
+- (And before these: the re-sort every 25 or 100 steps for 50, 257 and 258 ns/day for 260 under the plugin.)
+
+What the numbers say: a relist is 1.3 pair kernels of instructions and within ~2.4x of its own arithmetic, and it
+comes every fifth step because 1% of the atoms pass their half skins in 20 fs whatever the step; a list that lasts
+longer is a list that much bigger. cuPotential keeps no list and pays ~10% more for its pairs every step: at 2 fs
+the two come out level, at 4 fs the list is rebuilt twice as often and it does not.
+
+## The plugin's step at 2 fs, against omm-md's (2026-11-26)
+
+Cellulose under omm's integrator 138.5 ns/day (1258 us a step), omm-md 147.5 (1171), cuPotential with its integrator
+148.3. The two timelines side by side (nsys, graph nodes; a plain step 1130 us against 1057): the plugin's own passes
+over every atom - ommIn 39 us and ommOut 19, each alone on the device - and its pair kernel starting at 202 us where
+omm-md's starts at 108. All of them are bound by memory, not arithmetic: ommIn moves 92 bytes an atom, 37 MB in 39 us,
+~1 TB/s; the step kernel 70 MB in 85 us. So a pass folded into another kernel saves the bytes it no longer moves and
+its launch, not its time.
+
+Taken (OmmForce.cu's OmmNextIn, OmmSlotForces, RELIST_FIRST_MIN; Nonbonded::relistFirst), where omm's force is the
+context's one, every atom is one of the step kernel's units and nothing moves atoms or forces behind it (mixed
+precision, no virtual sites, the force whole in the integration's groups):
+- **The next step's positions from the step kernel**, from a graph's second step on: the float position at the atom's
+  system index, the half-skin and blown checks, the drift - ommIn's work, where the position is in registers. No ommIn:
+  -39 us, the step kernel +25 with the reference, the sort's reference, the half skin and the charge read (56 bytes an
+  atom), +17 with the half skin from the reference's w and the charge left where it is.
+- **The forces read by the step kernel from the engine's slots**: no ommOut (a one-thread kernel zeroes the flags in
+  its place), and OpenMM's buffer holds the other forces alone.
+- **The relist ahead of the mesh and the exceptions from 50,000 atoms**, both waiting for it: ApoA1 +3.2% under omm's
+  integrator and +1.9% under OpenMM's, Cellulose +0.5%, STMV +0.2%; DHFR and JAC lose 0.5-1.5% by it and keep the old
+  order. omm-md loses by it at every size (ApoA1 587 -> 550): its bonded terms are on the exception stream, OpenMM's
+  bonded kernel is held until the relist is in.
+
+One sitting, the commit before against this, ns/day (cuPotential with its integrator beside):
+
+| omm's force and integrator | before | now | cuPotential |
+|---|---:|---:|---:|
+| DHFR | 1594 | 1632 | |
+| JAC | 1601 | 1646 | |
+| ApoA1 | 540 | 559 | 528 |
+| Cellulose | 138.5 | 140.4 | 148.2 |
+| STMV | 57.9 | 58.8 | 57.9 |
+| DHFR, NPT | 1431 | 1462 | |
+| ApoA1, NPT | 499 | 514 | |
+| Cellulose, NPT | 128.4 | 130.1 | |
+| ApoA1, 4 fs | 1002 | 1034 | |
+| Cellulose, 4 fs | 259.7 | 262.9 | |
+
+Cellulose's plain step is 1111 us now: the gather to 28, the relist's kernels to 39, the pairs 176-985, the step
+kernel 989-1108 (119 us: 85 before, with ommIn's and ommOut's reads).
+
+Measured and not taken:
+- **The launch order alone** (the relist, the exceptions, the mesh and the pairs captured in six orders, no
+  dependencies changed): 138.5-138.6 each. The device runs what is ready; the order of capture is not a priority.
+- **The gather from the step kernel too** (the position at the atom's slot less its image, the slot's force zeroed,
+  the mesh zeroed behind its interpolation): Cellulose 140.4 -> 138.7, STMV 58.8 -> 56.9, ApoA1 557 -> 552, DHFR
+  +0.5%. Its writes are scattered from the units' order where the gather's are in slot order.
+- Not written: the drift since the sort bounded per atom by the reference's own drift (16 bytes an atom fewer in the
+  step kernel, ~0.5%).
+
+What is left of the gap on Cellulose (5%) is the same bytes: the step kernel's 119 us and the gather's 28 are passes
+over OpenMM's arrays - positions with their corrections, velocities in double, forces in 64-bit fixed point, 240
+bytes an atom - which omm-md's own layout does not move, and OpenMM's bonded kernel with its buffers' clear. Closing it
+means omm's own bonded terms and state inside the graphs, OpenMM's arrays written at a graph's end: not started.
+(test_integrator.py --system=apoa1: its 5 barostat cases' bounds are DHFR's and fail there before and after alike.)
+
+
+## A barostat's moves past the list's skins, on a large molecule (2026-11-26)
+
+test_integrator.py --system=apoa1 failed five barostat cases, before the step kernel's changes and after alike. Not the
+dynamics: stock OpenMM's own force and barostat take ApoA1's benchmark structure the same way (1287 -> 1077 nm^3 in
+30,000 steps; omm with its moves on the device 1281 -> 1097), and the device's moves hold the density OpenMM's do.
+What failed was the start: OpenMM's first changes are 1% of the volume, a one-axis move puts all of it in one length,
+and for ApoA1's molecules that is past what the half skins cover - a trial not taken, the largest change cut by a
+tenth, a dozen times over (12 of the first 30 one-axis moves; 28 of 1,200 in a run).
+- **The cut is to what fits** (OmmBarostat.cuh: ommBaroTrial keeps the worst atom's need over its half skin,
+  ommBaroDecide cuts the largest change to the drawn one over that, less 2%): 3 of the first 30 not taken, 3 of 1,197.
+- barostat_state's `last_tight`; the test holds a move's energy to the reference only when it was taken (a trial past
+  the list has no energy to hold to: the flexible barostat's 0.74 kJ/mol was that), and counts those it checked.
+ApoA1: 0 failed of the barostat cases; DHFR 50 of 50.
+
+## The step kernel under OpenMM: five ways measured, none taken; a launch that failed in silence (2026-11-26)
+
+After the copies were folded away the plugin's step kernel is 119 us of Cellulose's 1111 (omm-md's stepUnits 98).
+Each of these against 140.4 ns/day on Cellulose, 559 on ApoA1, 1633 on DHFR, 58.8 on STMV, one sitting:
+- The sort's reference not read (timing only - the drift bounded per atom by the reference's own, 16 bytes an atom
+  fewer): 140.4, 560, 1638. Not written.
+- The inverse mass from velm.w (8 bytes an atom fewer): 140.7, 558, 1634.
+- The stores of what changed alone (a position's and a correction's xyz, a velocity's xyz): 139.2, 545, 1631 - three
+  scalar stores for one vector's.
+- omm-md's Unit and UnitShape for the Cluster and the inverse masses (80 and 8 bytes a unit and an atom to 20 and a
+  table): 140.8, 556, 1617, STMV 59.1.
+- Its blocks 64, 128, 256 threads for 32: 140.3 / 140.1 / 138.3, DHFR 1615 / 1613 / 1524.
+So under OpenMM's arrays the kernel does not answer to its bytes as stepUnits did (dev notes, 2026-11-24); it is the
+double state and the fixed-point forces, four atoms a thread, at 8 blocks an SM.
+- **Blocks of 384 threads and more read 145.5 ns/day on Cellulose - and integrated nothing**: past the device's
+  registers the launch fails, nothing checked it, and the run went on with the forces alone. Now
+  `CK(cudaGetLastError())` behind the step's kernels: "too many resources requested for launch", seen with the block
+  put at 512.
+- The mesh's transforms held until the pairs are done (omm-md's order, by its launch order's accident): Cellulose
+  137.1, ApoA1 506, DHFR 1328.
+
+What is left between the plugin and omm-md (Cellulose 140.4 against 147.5, ApoA1 559 / 587, DHFR 1633 / 1741) is
+omm-md's loop whole - its own state, its bonded terms on the exception stream, no buffer cleared - and no part of it
+taken alone came to anything. Running that loop inside the plugin's graphs (the System's bonds, angles and torsions
+as omm's terms, read again when OpenMM says a parameter changed - Integrator::stateChanged - the state written to
+OpenMM's arrays at a call's end) would be NVT without a barostat, Langevin, HBonds, one omm force: ~5% there for a
+second integrator beside the first. Sized, not built.
+
+
+## omm-md's loop inside the plugin's graphs (2026-11-26)
+
+Built: OmmIntegrator.cuh's Native (LangevinMiddleIntegrator's `native_loop`, on by default). Where the System is what
+omm-md runs - one omm force, HarmonicBond / HarmonicAngle / PeriodicTorsion forces, a CMMotionRemover of frequency 1 or
+none, waters and X-H stars, no barostat, no virtual sites, mixed precision, no cutoff of OpenMM's own (it would reorder
+the atoms) - a graph is md.cu's: the re-sort, then each step's gatherAndClear, the engine's forces with termForces and
+sumSlotsChunk on its exception stream, and integrate.cuh's stepUnits on x, v in double in system order. No kernel of
+OpenMM's runs in it.
+- **OpenMM's arrays** are read (ommNativeIn: posq + its correction, velm; the momentum into the bins the first gather
+  sums) before a call's first such graph and after a step taken directly, and written (ommNativeOut) before anything
+  else reads them - a step taken directly, the call's end. Between calls everything is OpenMM's as before.
+- **The noise** is the step on OpenMM's arrays': the same counter (the context's step count, moved by each step's
+  gather), the same atoms' indices. 100 steps without noise 6.5e-7 nm from that step (the loop twice 6.3e-7); 30 with
+  the thermostat and one seed 1.2e-7.
+- **The bonded terms** from the System's forces, read again when OpenMM says a force changed (ContextImpl::systemChanged
+  reaches an integrator as stateChanged(State::Energy)) or a parameter did. **The exceptions** the constraints leave
+  among the terms too (the engine's own values, read back from the device; OmmShared::paramGeneration moves when the
+  force changes them or builds its engine again - then steps taken directly first, which bring the force's charges in).
+  With LJPME or no mesh they stay the engine's kernel's.
+- termForces takes every term by the nearest image, OpenMM's bonded forces as they stand unless told otherwise: the
+  same until a term is half a box wide. ommNativeSpan: the widest such term (and exception) as a part of the box, at a
+  call's ends; at 0.4 the loop is left for that context, said once (test_integrator.py's native wide-bond).
+- TermSet moved from md.cu to bonded.cuh for both.
+
+What each part was worth, ns/day (omm-md beside; `native_loop=False` the step on OpenMM's arrays):
+
+| | on OpenMM's arrays | the loop, the engine's exception kernel | + the exceptions among the terms | + the graph's priorities by size | omm-md |
+|---|---:|---:|---:|---:|---:|
+| DHFR | 1630 | 1652 | 1684 | 1680 | 1707 |
+| JAC | 1635 | 1632 | | 1684 | 1742 |
+| ApoA1 | 559 | 566 | 578 | 579 | 587 |
+| Cellulose | 140.4 | 143.1 | | 148.6 | 147.7 |
+| STMV | 58.8 | 60.3 | | 60.8 | 60.9 |
+
+At 4 fs (hydrogens 1.5 amu): DHFR 3040 (2916 on OpenMM's arrays), JAC 3166 (3065), ApoA1 1083 (1034), Cellulose 277.2
+(262.9), STMV 111.0 (108.0); cuPotential 2900, 2777, 1043, 296.9, 115.8.
+
+- **The graph's node priorities** (the mesh's stream above the pairs'): with them the transforms and the interpolation
+  run beside the pair kernel and both slow (ApoA1's pairs 183 us against 163, the step the same 277); without, as
+  md.cu's graph, the mesh waits for the pairs' last blocks. Once the exceptions were among the terms: ApoA1 566 with,
+  580 without; Cellulose 148.6 with, 145.5 without; STMV 60.8 / 60.4; DHFR the same. NATIVE_PRIORITY_MIN = 200,000 atoms.
+- The relist beside the mesh in the loop (relistFirst off), as omm-md.
+- The flags' check every 20 graphs for every 4: DHFR +0.25%. Not taken.
+- JAC's 3% to omm-md is the list: omm-md's grid finds skins 0.136 / 0.136, the integrator's ring around the force's
+  0.094 / 0.109 does not reach them (1687 with them given, before the exceptions moved).
+
+**The benchmark's numbers before this were short of a warm-up.** bench_openmm.py's --warm=5000 ended inside the
+list's timing on DHFR and JAC (a candidate is 0.05 s - 500 steps there - and there are twenty or so), and partly on
+ApoA1: the timed steps held captures and steps taken directly (ApoA1's call of 8,000: 2 captures, 2 direct steps). With
+3,000 timed steps DHFR read 1499 for 1680. Now 25,000 / 12,000 / 8,000 / 6,000 by size.
+**And it started from rest**, where the first picoseconds relist less: the list's first candidate - the force's own
+choice - read 283 us a step on ApoA1 for the 298 it runs at, 5% ahead of every other. Now from velocities at 300 K, as
+OpenMM's benchmark.py (the first candidate 291-295).
+
+
+## The loop under a barostat, CMAP and RB torsions; the list's timing (2026-11-26)
+
+- **The device barostat's moves in omm-md's loop** (nativeCapture's mv): the move's step evaluates with the energy
+  after an unconditional relist, baroHook(loop) takes the molecules' centres and the trial from the loop's positions
+  (OmmBarostat.cuh's kernels on double3 with an identity index), an accepted move scales nat.x, and the step after ors
+  the choice into its relist flag. The exceptions stay among the terms only where every one is inside a molecule (a
+  move's energies are the engine's; a rigid molecule's own do not change). NPT, ns/day, the loop against OpenMM's
+  arrays: DHFR 1527 / 1470, JAC 1462 / 1402, ApoA1 538 / 517, Cellulose 138.1 / 130.2, STMV 56.3 / 54.2 (cuPotential
+  1316, 1236, 466, 131.8, 50.9). test_integrator.py's barostat, barostat-move and npt-forces cases run it.
+- **CMAPTorsionForce and RBTorsionForce in the loop** (bonded.cuh's cmapForces, rbForces: a thread a term, atomics,
+  on the exception stream; the map's coefficients OpenMM's own, CMAPTorsionForceImpl::calcMapDerivatives). 400 terms
+  of each on DHFR, 100 steps: 7.1e-7 and 1.1e-6 nm from OpenMM's kernels (the loop twice 6.6e-7). Still on OpenMM's
+  arrays: Custom forces (CHARMM's impropers are a CustomTorsionForce), virtual sites, the Nose-Hoover chain.
+- **The list's timing** (tuneAfterGraph), four things:
+  - a candidate at least 4 graphs and 0.12 s (2 and 0.05): the cap 128 against 0 on JAC is 1.3% and was within a
+    trial's scatter;
+  - each stage times its own centre again and is judged among its own candidates - a best carried from an earlier
+    stage was the least of nine timings and of an earlier moment (JAC kept 128 overflow atoms by it: 1687 for 1710);
+  - the first ring's centre last, and rings again around a best that moved (two at most): JAC 0.094 / 0.109 ->
+    0.117 / 0.109, 1684 -> 1705;
+  - omm_openmm.tune_list(context) times it again, list_tuned(context) says when it is chosen. A start still settling
+    favours small skins: ApoA1 from its benchmark structure chose 0.04 / 0.096 in the first 10 ps (573 ns/day) and
+    0.05 / 0.12 once settled (580) - steady state 572 against 579.5 for the two given by hand.
+  It takes 5-10 s on DHFR and ApoA1 now, ~30 s on STMV. bench_openmm.py times the list again after --equil steps and
+  waits for it: a table of five arms run with --warm alone had the timing inside half its omm rows (DHFR 1579 for 1675).
+- **Large systems at 4 fs, looked at again**: omm-md --sorted (no list) on Cellulose at 4 fs is 212.8 ns/day against
+  the list's 274.0. Nothing new to build; cuPotential 296.
+
+
+## Custom forces in omm-md's loop (2026-11-26)
+
+What still ran on the older step (the step on OpenMM's arrays), measured on DHFR / ApoA1 against the loop (1679 / 579.5
+NVT, 1528 / 539.5 NPT): the loop off 1638 / 559.5; a CustomTorsionForce, CustomBondForce or CustomExternalForce
+1635-1641 / 558-560; a CMMotionRemover every 10 steps 1646 / 559.6; Nose-Hoover 1393 / 513; NPT with a
+CustomTorsionForce 1464 / 518; NPT with a periodic CustomExternalForce 946 / 385 (one step at a time: OpenMM's kernel
+takes the box as a launch argument, and its energy changes with a move); a CustomCVForce 984 / 416 (the host every step).
+
+Built: OmmIntegrator.cuh's ExtForce. Each CustomBondForce, CustomAngleForce, CustomTorsionForce and CustomExternalForce
+is a kernel of the loop's own: the expression parsed and differentiated by Lepton and written out by OpenMM's
+ExpressionUtilities (as CommonCalcCustom*ForceKernel does), inside a kernel compiled through CudaContext::createModule
+that takes the loop's positions (the engine's system-order float4), the box from the device (the step kernel's IC; a
+trial's from the barostat's state) and per-term and global parameters as arrays, and adds into the loop's forces on the
+exception stream beside the bonded terms. The geometry is bondForce.cc's, angleForce.cc's and torsionForce.cc's, written
+without OpenMM's vector operators (createModule does not bring them); periodic or not as the force says - no span check.
+- **The device barostat with a CustomExternalForce**: the step that moves keeps each restrained particle's force and the
+  energy; the trial evaluates the force again at the trial's positions and box; ommBaroPropose / ommBaroDecide add the two
+  energies to the engine's, and an accepted move swaps the forces (ommExtAccept). Bonded custom forces are inside
+  molecules and are not evaluated again.
+- **Outside the loop** (baroOn asks nativeCore): a CustomExternalForce's moves are OpenMM's, and a periodic one beside a
+  barostat steps one at a time, as before - said once with why the loop is not on.
+- **Measured** (DHFR / ApoA1, ns/day): CustomTorsionForce 1699 / 576, CustomBondForce 1701 / 579, CustomExternalForce
+  1710 / 581; NPT with a CustomTorsionForce 1533 / 542, with a periodic CustomExternalForce 1541 / 541 (from 946 / 385).
+- **Gates**: test_integrator.py's external (the loop against OpenMM's kernels; a trial's energy change against the
+  context's own, 0.018 kJ/mol of changes to 6049; an accepted move's forces) and custom.
+- **A bug found on the way**: omm_openmm.list_tuned never came true where the steps cannot be graphed (a CustomCVForce):
+  bench_openmm.py's wait on it never ended.
+- **Left on the older step**: Nose-Hoover (two passes over the atoms a step with the chain between - the loop would
+  recover only its own few percent), a CMMotionRemover of another frequency, CustomCompoundBondForce, virtual sites,
+  constraints past waters and X-H stars, double precision; and what needs the host every step (CustomCVForce, OpenMM's
+  NonbondedForce, another plugin's force).
+
+## Everything else into omm-md's loop (2026-11-26)
+
+After the custom forces, what the older step still took, each now the loop's (DHFR / ApoA1 ns/day unless said):
+- **A CMMotionRemover of any frequency**: gatherSlots' StepStart.cmFreq zeroes the momentum total on the steps whose
+  count the frequency does not divide (1646 / 559.6 -> 1678 / 579).
+- **Nose-Hoover**: stepUnits as a body of three phases (stepUnits, stepUnitsKick, stepUnitsRest), the plugin's ommChain
+  between the two passes: 1393 / 513 -> 1462 / 536. The second pass over the atoms is the scheme's.
+- **Virtual sites** (two- and three-atom averages, out of plane, local coordinates of up to four atoms): no unit of the
+  step kernel's; ommSiteForces / ommLocalForces move a site's force (the loop's and its engine slot's) to its atoms before
+  the step, ommSitePlace / ommLocalPlace place it after, in double, with the list's bookkeeping (ommNatOut). The local
+  site's force is its virtual work, derived here (the kernel's header). A 6.2 nm TIP4P-Ew box 1182 -> 1288 NVT,
+  1080 -> 1150 NPT; TIP5P 850 -> 911.
+- **Constraint components past a water or a star** (AllBonds, HAngles): ommBigStep, ommGridIn and ommGridOut take a
+  StepArgs - its x set, the loop's arrays in place of OpenMM's, the same bookkeeping. DHFR AllBonds 660 -> 669, HAngles
+  605 -> 599 (the solve is the step).
+- **CustomCompoundBondForce and CustomCentroidBondForce** (no tabulated functions): OpenMM's prepareExpression rewrites
+  the functions of particles (groups) as functions of points, and the forces are the expression's derivatives by each
+  point's coordinates; the generated code needs OpenMM's vectorOps and pointFunctions sources (exported, in no header:
+  declared in OmmIntegrator.cuh). A centroid bond: the groups' centres (ommGroupCentres), the compound kernel over
+  them, the groups' forces back by weight (ommGroupSpread). OpenMM's own centroid kernel is not known to run in a graph:
+  outside the loop its steps are one at a time.
+- **A hole closed**: the device barostat evaluates no bonded term at a trial - right only where each is inside one of
+  OpenMM's molecules, which bonds and centroid bonds make and angles, torsions and compound bonds do not. spanMol: one
+  across two molecules, and the moves are OpenMM's own (test_integrator.py's barostat span).
+- **Not the loop's**: double precision (the loop's forces and bonded terms are float), a SymmetrySite, tabulated
+  functions in compound and centroid bonds, forces outside the integration's groups, several omm forces or devices;
+  and what OpenMM evaluates with the host in every step (CustomCVForce, its own NonbondedForce or cutoff forces).
+
+## CustomCVForce, tabulated functions, and updates without a capture (2026-11-26)
+
+- **Tabulated functions** in compound and centroid bonds and in a CustomCVForce: OpenMM's placeholders for the parser,
+  its coefficients (computeFunctionCoefficients) on the device, a table a pointer in the kernel's `tabs` and a macro by
+  its width for the name the generated code reads. The generated blocks declare their own `index`: a term's parameters
+  are read through `ommI`.
+- **CustomCVForce** whose variables are custom forces of the loop's kinds: a pass of each variable's kernel with forces
+  off (its energy the variable's value), ommCVOuter - one thread, the expression's derivative by each variable, OpenMM's
+  on the host - then each variable's kernel again with its forces scaled (the kernel's `scale`). Beside the device's
+  barostat: the energy at the step and at the trial into the move's (extE), and the forces after the choice from where
+  the atoms then are (ommPosBack puts a rejected trial's positions back first). DHFR 984 -> 1591 ns/day, ApoA1
+  416 -> 560; NPT 814 -> 1419.
+- **A force's update keeps the graphs**: nativeBuild returns whether what a graph holds changed. The custom forces'
+  arrays are asked for in the same order each build and written in place where the sizes are those (extBuf); the bonded
+  terms are built again only where a hash of what the forces hold differs. A bias table updated every 500 steps:
+  1335 -> 1477 ns/day (every 100: 841 -> 1166).
+- **list_tuned again**: true too where a force only the loop can graph meets a context outside the loop (no graph, no
+  timing).
+- **A force outside the integration's force groups** is left out of the loop's step (beside a barostat a
+  CustomExternalForce or CustomCVForce so placed keeps the loop off: a move takes every force's energy).
+- **RMSDForce** (the System's own or a CustomCVForce's variable): ommRmsdSums (positions, positions x the centred
+  reference, |x|^2 - one pass), ommRmsdSolve (one thread: Horn's 4x4 matrix, its largest eigenpair by Jacobi rotations in
+  double, the rotation, the RMSD) and ommRmsdForces. OpenMM's kernel takes the sums to the host for the eigenproblem.
+  The System's own beside a barostat: OpenMM's moves (its energy changes with a move; as a variable it is taken at the
+  trial with the CustomCVForce).
+- **SymmetrySite** (ommSymForces, ommSymPlace: R p + t, in the box's fractional coordinates where it says so, the box
+  the step kernel's) and **harmonic bonds, angles and periodic torsions as a CustomCVForce's variables** (OpenMM's forms
+  as expressions through the custom forces' kernels). A site that is a copy across the box has exclusions with its
+  molecule that wide: the loop only where the exceptions use periodic boundary conditions.
+- **What is left, and why**: a force OpenMM evaluates through its own nonbonded utilities (CustomNonbondedForce - NBFIX,
+  soft-core alchemy - CustomGBForce, CustomHbondForce, its NonbondedForce) needs the pairs omm's engine lists: a pair
+  kernel compiled from the expression over the engine's list, with its overflow atoms, its overflowed groups, a second
+  evaluation at a barostat's trial and the long-range correction - a project of its own, and a second pass over the
+  pairs. Double precision needs the step kernel, the bonded terms and the custom kernels in double. Single precision
+  and other platforms are OpenMM's integrator's by construction.
+
+## CustomNonbondedForce in omm-md's loop (2026-11-26)
+
+Measured first: a System that keeps a CustomNonbondedForce beside the omm force (zero strength, every pair, the
+exclusions the exceptions) was stepped one at a time - DHFR 635 ns/day against 1674, ApoA1 239 against 579.
+
+Built: ommPair, a pair kernel compiled from the force's expression (ExpressionUtilities, as the bonded custom kernels)
+and launched through Nonbonded::afterPairs - after the engine's pair kernel, on its stream, over its list: a group a
+warp, a lane an entry of each 32, the entry's image from its code and the box (PC's, the trial's at a barostat's
+trial), its mask the group's atoms in reach and not excluded. Forces into the engine's slots (a rejected trial's go
+back with the engine's), the energy into the engine's (the move's dE takes it).
+- **What it needs**: CutoffPeriodic with a cutoff within the omm force's (the list's reach), exclusions equal to the
+  omm force's exceptions (the list's masks), no computed values, at most 32 interaction groups (two words an atom; a
+  pair counted once a group that holds it - OpenMM's, measured with two overlapping groups).
+- **No overflow atoms** with such a force (nativeCapture's cap 0: an atom past its half skin is a relist): the kernel
+  takes the list alone. A group whose list overflowed its room (the engine takes its pairs from the columns until the
+  host grows the list) takes every later slot by the nearest image with the exclusions from exStart / exList -
+  checked by a build with every group sent that way (6.7e-8 nm from OpenMM's in 20 steps, control 2.9e-8).
+- **The long-range correction** (a barostat's move): its coefficient by Gauss-Legendre over classes of equal
+  parameters, OpenMM's formula - -261079.94 against OpenMM's -261079.90 on the test's force. OpenMM's own helper
+  (CustomNonbondedForceImpl::prepareLongRangeCorrection) returns Lepton's compiled expressions, whose layout depends on
+  LEPTON_USE_JIT and asmjit's headers, not installed: a crash. With interaction groups and a barostat: OpenMM's own.
+- **OpenMM's utilities' cutoff** made the loop refuse (its atoms are reordered after a step): under the loop
+  cu.reorderAtoms is not called - OpenMM's arrays are not the loop's - and is on the steps taken directly.
+- **Speed**: DHFR 635 -> 1155 ns/day, ApoA1 239 -> 377, NPT 1030. The kernel is a second pass over the pairs and is
+  plain (each lane loads the group's atoms; a branch a pair): room left.
+- **Computed values** (each a per-particle expression of the particle's parameters and the globals: evaluated on the
+  host once a class of parameters, one more parameter a particle - in the correction's integrals too) and **64
+  interaction groups** (two 64-bit words an atom).
+
+## The engine in double under the loop (2026-11-26)
+
+An Ewald tolerance under 1e-4 puts the omm force's engine in double (prm.dbl) inside a mixed-precision context; the
+loop refused it (nextIn). Now: stepUnitsD / KickD / RestD (the body's DBL: the slots' forces from fslotD, the positions
+out to the engine's double array too), ommNatOut and ommNativeIn the same, the sites' and the big components' kernels
+reading fslotD, a CustomNonbondedForce's kernel adding into fslotD (OMM_FT), afterPairs in forcesD. The bonded terms
+and the custom kernels stay single precision, as OpenMM's are in a mixed context. DHFR at 2e-5: 407 ns/day against 404
+on OpenMM's arrays, NPT 370 against 367 - the gain is the loop's few microseconds of a step four times as long.
+- (A double-precision context: the next section. A percent was this case's gain; a double context's is 4-5%.)
+
+## A double-precision context in omm-md's loop (2026-11-26)
+
+Built after all (the goal was every case): in a double context every force sum is double.
+- **The sums**: nat.fD (double4, zeroed a step) in nat.f's place - StepArgs.fD for stepUnitsD and the big components'
+  loads; the sites' kernels, ommExtAccept, ommGroupPos / Spread and ommRmsd* are templates on the sums' and positions'
+  types; the compiled kernels write OMM_F and read the engine's double positions (N.outD / sysPosD; a trial's the same,
+  ommPosBack putting both back). Parameters, scales and kept forces are double arrays in every context (a kernel casts
+  them to its precision).
+- **The bonded terms**: omm's term kernels are single precision. In a double context HarmonicBond, HarmonicAngle,
+  PeriodicTorsion and RBTorsion forces go through the compiled kernels (as a CustomCVForce's variables do), in double
+  from the double positions, each term as OpenMM's own - no nearest image, no span check; CMAP by ommCmapD.
+- **OpenMM's own precision, matched** (found by the loop against the step on OpenMM's arrays, which came to 8e-9 nm in
+  12 steps with every kernel in double): its harmonic and torsion kernels hold their parameters in single precision in
+  any context (-> 4e-11), and the periodic torsion's multiplies k by the periodicity in single precision (-> 2e-14);
+  the custom bond / angle / torsion / external kernels' per-term parameters and every custom force's globals are
+  single precision too, the compound and centroid bonds' per-bond ones double. The pair kernel's cutoff and switch
+  constants in full precision, its image shifts from PCD.
+- **The big components' kernel**: its shared memory's size is an attribute of the instantiation the context set up
+  (ommBigStep<double4> in a double context): the loop launches that one.
+- **Measured**: the loop against the step on OpenMM's arrays, 12 steps - plain, Nose-Hoover, external, custom, TIP4P-Ew
+  1.8e-14 nm (control 2.5e-15); centroid, CV, pair 1-5e-12; AllBonds 4e-11 (control 2e-12: the solver's float
+  corrections). A barostat's trial energy against the context's own: 1e-8 kJ/mol.
+- **Speed** (DHFR, double precision): 724 ns/day against 686 on OpenMM's arrays, NPT 633 against 606.
+
+## The pair kernel, tuned (2026-11-27)
+
+The first numbers (1155 ns/day on DHFR) were of an expression of zero strength, which Lepton folds away: with a real
+one the first kernel was 852 (a Lennard-Jones term), 750 (a table by type), ApoA1 249 - against 312 / 259 / 173 stepped
+by OpenMM's own, and 1665 / 580 with no such force.
+- **As the engine's pair kernel** (852 -> 1105, 750 -> 1012, ApoA1 249 -> 343): the group's atoms and parameters in
+  shared memory; every one of its eight atoms computed, an excluded or out-of-range pair a zero by select (a branch a
+  pair ran whenever any lane of the warp took it); the next entry's position and parameters loaded a pass ahead; the
+  parameters gathered into slot order each step (ommSlotParams: one load deep, not two through the slot's atom), single
+  precision in a mixed context; the globals read once; the expression's function inlined.
+- **The switching function** without its branch (1007 -> 1049).
+- **Interaction groups**: an entry no group holds with the group's atoms is passed over, a group none of whose atoms is
+  in any set returns; where every group has a set of under a twentieth of the atoms (an alchemical term) an entry's
+  position and parameters are loaded only past that test, its bits alone a pass ahead (DHFR 1298 -> 1350, ApoA1
+  420 -> 445; OpenMM's own, which visits those atoms' tiles alone: 1147 / 433). Dense groups 1198.
+- **Not taken**: a block's occupancy hint (__launch_bounds__(128, 8): 1105 -> 732, registers spilled; (128, 5): the
+  table 1017 -> 1047, the Lennard-Jones 1104 -> 1052).
+- **Where it stands**: the kernel costs what the engine's own pairs do (~50 us of DHFR's step) - a second pass over the
+  list. NBFIX itself is a Lennard-Jones table by type pair: in the engine's own kernel it would be nearly free.
+- **A test's fault found**: the double group's `state` shadowed the helper the virtual sites' group calls - the suite
+  stopped there (in the commit pushed as bd48bcb); and the custom and external comparisons at 300 steps were at their
+  systems' chaos (100 now).
+
+## A Lennard-Jones table in the engine's own pair kernel (2026-11-27)
+
+The pair kernel above is a second pass over the pairs. NBFIX - the case that matters - is a Lennard-Jones term by a
+table of types, which the engine's own kernel can take in its own pass.
+- **Found by value**: pairLJTable evaluates the force's expression (Lepton, on the host) for every pair of classes at
+  two distances for A and B and a third to hold them; the classes are atoms of equal custom parameters and equal omm
+  sigma and epsilon (the table: the custom A, B plus the Lorentz-Berthelot term's), up to 200; class 0 the atoms whose
+  row is all zero (a water's hydrogens: the kernel's uniform skip, as its own for an atom without LJ). It needs the omm
+  force's cutoff and switch, no interaction groups, no parameter offsets, a single-precision engine without LJPME.
+- **The engine**: groupForcesT's TAB (a template flag last, default off: the plain kernel's code is what it was) -
+  the group's classes in shared memory, an entry's class loaded a pass ahead, A and B one load from tab[ci * n + cj];
+  directPairs takes the table too (overflow atoms and a group past its room), so the engine's every pair path does and
+  the force needs no kernel of its own. Nonbonded::ljTab / ljCls / ljNc are set for the loop's graphs alone: on a
+  step taken directly OpenMM's own kernel evaluates the force.
+- **The slots' arrays once a graph**: the re-sort lays the slots out and a relist rebuilds lists, not slots - the
+  classes (ommSlotClass) and the separate kernel's parameters (ommSlotParams) are gathered after nb.rebuild, not every
+  step (the separate kernel: 1102 -> 1351 with it and the fold's other changes; a table of 600 classes, not folded, 1032).
+- **Steps** (DHFR / ApoA1, every LJ term in a 15 / 21-type table; plain 1665 / 580; OpenMM's own 544 / 202): the first
+  fold 1579 / 484; overflow atoms kept (the table in directPairs: no forced cap 0) 1612 / 501; the plain kernel's
+  launch bound on the TAB variant too (64 registers, 8 blocks an SM: it fits) 1676 / 560. NPT 1501.
+- **Test faults of mine found on the way**: a comment put mid-line commented out the long-range correction's setting
+  (the correction's test then compared nothing); the fold's state was not cleared at a rebuild.
+
+## A sparse interaction group's few atoms without the list (2026-11-27)
+
+An alchemical term's CustomNonbondedForce - a few atoms against the rest - walked the engine's whole list for the pairs
+of those few: DHFR 1384 ns/day against the plain system's 1676, ApoA1 457 (580).
+- **The direct pass**: where every group's smaller set is under a twentieth of the atoms and their union (the special
+  atoms) is at most 128, with at most 4096 exclusions among them, ommPairDirect replaces the list kernel: a thread a
+  slot against every special atom by the nearest image - their positions, parameters, group bits and excluded partners
+  in shared memory - a pair of two special atoms taken by the later one's thread alone, the special atoms' forces summed
+  a warp at a time into shared memory and once a block into their slots. The slots' ranks among them, the special
+  atoms' slots and their excluded partners' slots are found once a graph with the slot-order parameters (ommSpSlots,
+  ommSpExcl).
+- **The cull**: in a rectangular box a warp bounds its 32 slots at the current positions and, past the cutoff from the
+  special atoms' box, reads nothing more - the slots are in space's order, so most warps stop there. A triclinic box
+  evaluates every warp (the nearest-image of two boxes' centres is not a bound there).
+- **Beside the engine's pairs, not after them**: the step's own evaluation launches it on the exceptions' stream (the
+  engine's `extra` hook, ahead of the bonded terms); a trial's or a host step's evaluation keeps it after the pairs.
+- **Steps** (DHFR / ApoA1, 30 atoms against the rest): after the pairs 1170 / 488; whole warps without a pair skip the
+  expression, the set split over the grid's y in 8 1475 / 521; the slots once a graph 1497 / 524; the cull 1508 / 523;
+  on the exceptions' stream 1629 / 519; and there the y split dropped - each split repeats the cull - **1676 / 544**
+  (plain 1676 / 580). NPT 1478 at the y split.
+- **Overflow atoms kept**: a pair force of the list kernel forces the engine's overflow cap to 0 (that kernel walks
+  the list alone); a direct pass reads the slots, so with direct passes only the engine keeps its overflow atoms - the
+  plain system's whole ApoA1 difference at a fixed list (0.05 / 0.12 nm, 1024: plain 581, the direct pass not launched
+  558, so 13 us of a step were the cap, not the pass): **ApoA1 544 -> 562**, DHFR 1686 (its cap was 0 already), NPT
+  1511 / 523 (plain 1533 / 540). The 0.02 nm skins of the `pair direct overflow` test overflow on 2451 of 2498 steps.
+- **Not taken**: a bitmap of special slots for the list walk (one word an entry for two): 1363 / 463, nothing; a stream
+  of its own forked from the exceptions' 1584 / 522; y splits of 2, 4, 16, 32 on the list's side and 2, 4 beside it.
+- **A cache's fault found**: kernelOf keyed its kernels by source alone, so a second kernel of one source got the
+  first's function (CUDA_ERROR_INVALID_VALUE at its launch); modules by source, kernels by source and name now. And
+  a failed launch of the direct pass names CUDA's error.
+- **Tests**: `pair direct` (two overlapping groups, 80 special atoms, beside the barostat without the long-range
+  correction - groups with the correction under a barostat are the host's), `pair direct overflow`, `double pairdirect`.
+
+## The list kernel beside the engine's pairs (2026-11-27)
+
+A CustomNonbondedForce the engine cannot fold (a switch or cutoff of its own, another form, groups not sparse) is a
+second pass over the list, launched after the engine's pairs on their stream. DHFR's pair kernel is a partial wave
+(2945 groups, 736 blocks of 128 against the 864 an A100 holds at 8 a SM), so a second kernel after it waits on its tail.
+- **Forked after the relist**: the engine calls `besidePairs` (new, both precisions) just before its pair kernel; the
+  loop's step forks the list kernels there onto a stream of its own (the pairs' priority) and `afterPairs` joins them.
+  Any evaluation that does not fork them (a trial's, a host step's) has `afterPairs` launch them itself, so no path
+  can skip them. (A first build forked them from the float path alone, and the double engine's tests caught it.)
+- **Steps** (DHFR): a switched Lennard-Jones term of its own 1062 -> **1112**, two dense interaction groups 1229 ->
+  **1329**, NPT 975; ApoA1 330 either way (its pair kernel fills the device). The folded and direct cases unchanged
+  (1669, 1683).
+- **Where it stands**: the kernel itself is ~65 us of DHFR's step against the engine's 53 - a second walk of the list;
+  only compiling the expression into the engine's own kernel would remove that.
+
+## A correctness pass over the pair work (2026-11-27)
+
+An independent read of 3d39a2f..9ae9400 (the table fold, the direct pass, the overflow cap, the list kernel beside the
+pairs) found no definite fault; these were tightened, and the triclinic boxes and ApoA1 run.
+- **The fold's form test**: A and B from 0.25 and 0.4 nm, the form held at 0.7 nm alone - an expression with a cap at
+  short range or a piece of its own past 0.7 nm would have folded as plain A/r^12 - B/r^6. Now held at six more
+  distances (0.12, 0.18, 0.55, 0.7, midway to the cutoff, 0.98 of it), and the table's B symmetric as well as its A.
+- **The direct pass's bounds**: its shared memory is static, so a double context's many parameters could pass 48 KB and
+  fail the compile instead of taking the list kernel - the bytes are counted and the list kernel taken past 48 KB; and a
+  group with an empty set (no special atoms, OMM_NSP 0) takes the list kernel.
+- **Tests**: `pair fold overflow` (the table through the engine's overflow atoms and a group past its room, 0.02 nm skins);
+  `pair table wide` (250 types, past the 200 classes: the separate kernel's tabulated functions, which `pair table` no
+  longer reached once it folded); and every pair case now checks the plugin's own report that the table engaged - or
+  did not - so a fold that silently fell back cannot pass. The pair cases pass on the triclinic DHFR boxes (dodecahedron,
+  truncated octahedron: the direct pass's unculled minimum-image path) and on ApoA1.
+
+## The expression in the engine's own pair kernel (2026-11-27)
+
+The list kernel beside the engine's pairs was a second walk of the list (DHFR: ~65 us against the engine's 53). Now a
+CustomNonbondedForce that is neither a table, sparse nor direct rides in a copy of the engine's pair kernel,
+`ommPairFused` (NVRTC, the same source as the list kernel): the engine's terms - OpenMM's Coulomb by the engine's split
+polynomial, its constants baked in as literals, and the Lorentz-Berthelot LJ switched - and the expression's, each under
+its own cutoff, one list walk, a pair's two forces summed before the atomics. A group whose list overflowed its room
+takes every later slot by the nearest image, both terms (the engine's own kernel takes those from the columns).
+- **The engine's hook** `ownPairs`: in place of the plain float pair kernel (not the table's, LJPME's, the all-pairs or
+  internal-box paths, nor double). `afterPairs` fails loudly if an evaluation's pairs did not take the force, and
+  `besidePairs` does not fork it. A float engine and context only; one such force (others keep the list kernel).
+- **Steps**: DHFR switched LJ 1112 -> **1308**, NPT 975 -> **1139**, two dense groups 1329 -> **1368**; ApoA1 switched
+  LJ 330 -> **405** (plain 580). The fused kernel is 88 us of DHFR's step (the two were 53 + 65); `__launch_bounds__`
+  at 6 blocks an SM the same, at 8 it spills (1156 ns/day).
+- **Tests**: each pair case checks the plugin's report of which engine path it took - the table, the expression in the
+  engine kernel, or neither - against what the system says it must (`engine_paths`: the table where its classes, the
+  force's parameters with each atom's own sigma and epsilon, are at most 200; fused where not a table, sparse or direct).
+  On ApoA1 the fold cases are past 200 classes (CHARMM's types times the case's twelve) and fuse instead, and the groups
+  case is sparse. All suites pass (integrator 114, parity, plugin; the pair cases on the triclinic boxes and ApoA1).
+
+## A race in the all-pairs path inside the graphs (2026-11-28)
+
+Found while sizing implicit solvent: OpenMM's DHFR protein in vacuum (2,489 atoms, NoCutoff) under omm's force and
+integrator blew up - NaN energy, velocities ~1e8 nm/ps - within 400 steps, and its step kernel read 249 us (the
+constraints iterating on garbage). Only with the System's CMMotionRemover, only inside graphs (graph_steps=1 matched
+OpenMM's own to 2.4e-4 nm/ps at friction 0), and at any of its frequencies - 1000 too, with no removal due: an empty
+kernel in place of the momentum's two did the same. The cause was ordering, not arithmetic: inside a capture omm's
+force runs on its own stream, from a graph's second step waiting only for the step before's end (evPrev), its forces'
+way into OpenMM's buffer waiting for that buffer's clearing (waitOut). The all-pairs path has no way out of its own - its
+pair and exception kernels add into OpenMM's buffer as they go - and never waited: it raced the clear, and a kernel at
+the step's start (the remover's) moved the clear late enough to wipe forces already added.
+- **Fixed**: the all-pairs kernels wait for waitOut too. The protein runs at 4276 ns/day (NoCutoff; 3872 with a
+  2 nm cutoff) where it was 610, and matches OpenMM's own to 3.1e-7 nm after 100 steps.
+- **Test**: `vacuum` and `vacuum cutoff` in test_integrator.py - the protein with its remover, 100 steps in 50-step
+  graphs against a step at a time (1.1e-12 nm) and OpenMM's own; with the wait taken out they read 6.6e-2 and 6.18 nm.
+  Nothing ran a non-periodic System in graphs before.
+
+## CustomGBForce in omm's own kernels (2026-11-28)
+
+Implicit solvent (OpenMM's app: amber14 with implicit/gbn2.xml, gbn.xml, obc1/2.xml, hct.xml) is a CustomGBForce of one
+shape: a computed value over pairs (I, exclusions not applied), a value of each atom alone (the Born radius B), two energy
+terms of each atom and one of pairs. OpenMM's kernel was ~180 us of DHFR's protein's (2,489 atoms) 240 us step, and took
+omm's integrator off its graphs ("needs the host between steps"). OmmGB.cuh: OpenMM's CUDA kernel for a CustomGBForce
+is now omm's where the System has omm's force on one GPU (the barostat's rule), and the shape is this one - the first
+computed value over pairs, the rest of single atoms, no exclusions on a pair term, no periodic cutoff, no atom position in
+an expression, no energy derivatives, single or mixed precision. Anything else - and any System without omm's force or
+over several GPUs - is OpenMM's own kernel from its CUDA factory (said so, with the reason).
+- **Five passes** in OpenMM's order: the pair value (a warp a pair of 32-atom tiles, every pair once, both atoms' shares),
+  the atoms' values and their energy terms, the pair energy terms (forces, and their derivatives by both atoms' values),
+  the chain through the atoms' values to the pair value's, the pair value's forces. NVRTC from the expressions (OpenMM's
+  expression utilities, its tabulated functions), on OpenMM's stream, forces into its fixed-point buffer, OpenMM's atom
+  order throughout (parameters by atomIndex); the energy read back only when asked. omm's integrator takes the force into
+  its graphs (OmmShared::deviceForces).
+- **Accuracy**: energy within 0.006 kJ/mol of OpenMM's (-20066 kJ/mol), forces 4-5e-7 relative, 100 steps at friction 0
+  3e-7 nm apart - GBn2 and OBC2, every pair and a 2 nm cutoff; a parameter changed in the context the same.
+- **Steps**, DHFR's protein, ns/day (stock / omm's force under OpenMM's integrator / omm's force and integrator):
+  OBC2 888 / 992 / 1196, with a 2 nm cutoff 813 / 945 / 1150; GBn2 724 / 820 / 957, cutoff 702 / 793 / 929.
+- **What is left is arithmetic**: the passes are 40 (value), 30 (pair energy), 60 us (the value's derivative by r, both
+  directions: GBn2's Born integral - a log, reciprocals, two table lookups - twice a pair), no spills (40-56 registers).
+  Tile I's atoms read from shared memory instead of passed around the warp: no change. Storing each pair's derivative in
+  the value pass (25 MB here, N^2) would trade the 60 us for its writes and reads and a heavier value pass: not built.
+- **Tests**: `gb gbn2`, `gb gbn2 cutoff`, `gb obc2`, `gb obc2 cutoff` (energy, forces, 100 steps in omm's graphs against
+  OpenMM's own, and that omm's kernels took it), `gb parameters` (updateParametersInContext), `gb fallback` (exclusions
+  on the pair term - the NonbondedForce's exceptions, OpenMM's rule - left to OpenMM's kernel, said so).
+
+## GBSAOBCForce (2026-11-28)
+
+OpenMM's built-in OBC (amber99_obc.xml and the like; implicit/*.xml give CustomGBForces) as the CustomGBForce
+OpenMM's own documentation gives for it (CustomGBForce.h: the Born integral with its engulfed-sphere correction, offset
+0.009 nm, alpha 1, beta 0.8, gamma 4.85, the ACE surface term), its dielectrics and surface energy as constants, through
+the kernels above (OmmGB.cuh's OmmCalcGBSAOBCKernel; updateParametersInContext builds it again).
+- **With a cutoff OpenMM's kernel shifts each pair's term to zero there**: -pre q1 q2 (1/f - 1/rc), the self term not -
+  the documented form left the energy 8349.04 kJ/mol off at 2 nm on DHFR's protein, the forces the same; that number is
+  pre/rc times the sum of q1 q2 inside the cutoff, to the hundredth. Now -0.002 kJ/mol.
+- **Only under omm's integrator.** OpenMM's GBSAOBC kernel is hand-written, and step for step faster than omm's generic
+  ones (Born sums 38 us, pair energy 32, the chain folded into its nonbonded kernel; omm's 27 + 31 + 48 - the derivative of
+  the Born integral through max, abs and step): under OpenMM's integrator omm's would cost (962 against 1062 ns/day), so
+  there the factory keeps OpenMM's. In omm's graphs: 1051 -> **1153** ns/day, with a 2 nm cutoff 936 -> **1108**.
+- **Tests**: `gb gbsaobc`, `gb gbsaobc cutoff` (energy within 0.003 kJ/mol, forces 6-7e-7, 100 steps 3e-7 nm).
+- Seen in passing, not GB's: omm's force alone under OpenMM's integrator on a non-periodic protein trails stock (990 /
+  1051 without a cutoff, 836 / 936 with one - and before any of this, 705 / 723 with GBn2): the all-pairs path stepped
+  outside graphs. Not taken up.
+
+## omm's force under OpenMM's integrator, a non-periodic protein (2026-11-28): measured, nothing taken
+
+OpenMM's DHFR protein in vacuum (2,489 atoms), OpenMM's LangevinMiddleIntegrator, us a step: stock 65.3 / omm's force
+66.7 with every pair, 66.6 / 74.1 with a 2 nm cutoff. Under omm's integrator the cutoff case is 44.5 (3879 ns/day, 1.5x
+stock) - the answer for such a System is omm's integrator. One step side by side (cutoff): omm's all-pairs kernel 25.9
+us against OpenMM's nonbonded 24.2, its exceptions (12.5 us) beside it on OpenMM's stream, OpenMM's bonded kernel after
+omm's join where stock runs it first - the same work in another order.
+- **The exceptions' atomics skipped for a zero** (7,084 of the protein's 13,640 are exclusions: no mesh, so no term) and
+  the all-pairs path leaving out the constrained pairs as the list path does: 66.7 / 74.1 -> 67 / 74. Not taken.
+- **omm's graph on a stream of its own, joined at the evaluation's end** (OpenMM's ForcePostComputation), so OpenMM's
+  bonded kernel runs beside the pairs: 70.5 / 76 - slower. Not taken.
+- **The list in an internal box instead of every pair** (CNP_ALLPAIRS_MAX 0): 172 us under OpenMM's integrator, 146 under
+  omm's. The threshold stands; the cutoff kernel already skips tile pairs whose boxes are past the cutoff.
+- The forces against stock's after 200 steps read 1.8e-4 relative with positions 4e-7 nm apart - at HEAD before these
+  arms too, so not theirs.
+
+## Moved from the README (2026-11-30)
+
+From omm/README.md, section "The OpenMM plugin" (everything after the build line and the first code block; the README now summarises it):
+
+`omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
+system's size and the integrator's step - and under omm's integrator by timing (below). The force is OpenMM's own Force
+class in the plugin, made from the NonbondedForce in place and saved and loaded by OpenMM's XmlSerializer, so there is
+no wrapper to build (making it: 0.08 s for STMV's million atoms). It takes everything a
+NonbondedForce can be set to:
+
+- every nonbonded method: PME and Ewald (omm's mesh); LJPME (the dispersion's long range on a second mesh: DHFR 1105
+  ns/day against stock's 475, forces 3.2e-4 from stock's converged against stock's own 6.3e-4 at the same tolerance);
+  CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with its polynomial where the split's is);
+  CutoffNonPeriodic (the same, in an internal box no image comes within the cutoff of - rebuilt bigger when the atoms
+  spread toward its edge, and an evaluation that finds them past it takes every pair within the cutoff directly);
+  NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile; CutoffNonPeriodic below 5,000 atoms too, with the
+  cutoff in the tile - whole DHFR NoCutoff 156 ns/day against stock's 154). The exact methods match stock's forces and
+  energy to stock's own mixed-precision error;
+- any box OpenMM takes, triclinic too (Modeller's rhombic dodecahedron and truncated octahedron: DHFR at 1479 and 1420
+  ns/day against stock's 697 and 665, PME 3.1-3.2e-4 from stock's in double);
+- the Ewald error tolerance (below), or given PME parameters (setPMEParameters: omm's split is its own, so it takes the
+  accuracy they imply by OpenMM's own rules, alpha = sqrt(-ln(2 tol)) / rc and a grid of 2 alpha L / (3 tol^(1/5)), and
+  past its reach hands the force to OpenMM's own kernel); given LJPME parameters (the alpha, as given);
+- the LJ switching function, the dispersion correction, the reaction field dielectric, exceptions at the atoms' own
+  positions or (setExceptionsUsePeriodicBoundaryConditions) the nearest image;
+- global parameters and parameter offsets, updateParametersInContext (below), a reciprocal-space force group and
+  setIncludeDirectSpace (below);
+- any number of contexts a process and of omm forces a context (two in one context share its device constants, each
+  putting its own back at the start of its evaluation), and a context over several GPUs (DeviceIndex "0,1": omm's force
+  on the first, which OpenMM sums the others' forces into; omm's integrator hands such a context to OpenMM's step kernel);
+- every platform: on CUDA omm's kernels, elsewhere (Reference, CPU, OpenCL) OpenMM's own NonbondedForce kernel;
+- boxes from twice the cutoff across (the list's skins cut to fit a small one) of any shape up to
+  ~67 million atoms at water's density (65,536 columns, widened as a box widens, of at most 1,024 atoms at the start)
+  (DHFR tiled to 850k atoms, and to 149 nm tall: 3.5e-4 - past ~130 nm the mesh's spread goes without its tiles), a barostat squeezing a small box to twice the cutoff (the
+  skins cut to fit as it goes); an error - a limit passed - is an OpenMMException, never the process ended;
+- nothing an evaluation finds past its room makes it wrong: a group's list past its room has its pairs computed
+  directly (and the list grown at the next check), a spread tile past its room is spread straight into the mesh, a
+  re-sort whose layout does not fit is not taken (the old layout relisted) and the engine is built again for it.
+
+Double precision: a double-precision context, or an accuracy float cannot reach (a tolerance under 1e-4), takes omm's
+double kernels - positions, pairs, exceptions and the mesh in double, the list in float - and its accuracy tiers to
+1e-7 (DHFR against stock's classical Ewald in double: 3.4e-6 at 1e-5, 5.9e-7 at 1e-6, 7.9e-8 at 1e-7; the exact methods
+6e-8 from stock's double, where stock's mixed precision is 2e-5). DHFR in a double context: 561 ns/day with OpenMM's
+integrator and 650 with omm's, stock's 316. Under 1e-7 (or given PME parameters implying it), past omm's reach, OpenMM's
+own NonbondedForce kernel computes the force, saying so - stock's numbers, whatever they are (DHFR's PME energy at
+1e-8 in mixed precision is 1.1e16 kJ/mol from stock's kernel; classical Ewald or double precision is the way there).
+
+```python
+integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True
+```
+
+`native_loop`: where the System is what omm-md runs - one omm force, HarmonicBond, HarmonicAngle, PeriodicTorsion,
+RBTorsion and CMAPTorsion forces, CustomBond, CustomAngle, CustomTorsion, CustomCompoundBond, CustomCentroidBond,
+CustomExternal, CustomCV and CustomNonbonded forces (below), a CMMotionRemover or none, any constraints (HBonds, AllBonds, HAngles), virtual sites, a
+Langevin, Verlet or Nose-Hoover step, no barostat or one whose moves are made on the device (below), mixed or double precision - the graphs are omm-md's own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
+OpenMM's arrays are read at a call's start and written at its end (and around a step taken directly), so everything
+between calls - states, checkpoints, setPositions, energies, a force's updateParametersInContext - is as before; the
+scheme and the noise are the same, and the positions those of the step on OpenMM's arrays to the forces' rounding
+(`test_integrator.py`'s native). `omm_openmm.native_loop(context)` says whether the graphs run it, or why not; any other
+System, or `native_loop=False`, is stepped on OpenMM's arrays. The loop's bonded kernel takes every term by the nearest
+image: a bonded term without periodic boundary conditions that comes to 0.4 of the box wide (checked at each call's
+ends) ends the loop for that context, said once. A custom force - CustomBondForce, CustomAngleForce, CustomTorsionForce
+(CHARMM's impropers, a distance restraint), CustomCompoundBondForce, CustomCentroidBondForce (a restraint between
+centres of mass; their tabulated functions too), CustomExternalForce (a restraint to a place) - is a kernel of the loop's own,
+its expression compiled as OpenMM compiles it (OpenMM's geometry and arithmetic; periodic or not as the force says;
+per-term and global parameters), reading the box from the device: so a periodic restraint beside a barostat stays in
+the graphs, and the device's barostat takes a CustomExternalForce's energy at each trial (`test_integrator.py`'s
+external and custom). Outside the loop OpenMM's kernels evaluate them, a CustomExternalForce's barostat moves are
+OpenMM's own, and a periodic one beside a barostat, or a CustomCentroidBondForce, RMSDForce or CustomCVForce, is stepped one step at
+a time. An RMSDForce is the loop's too (its superposition solved on the device), and a CustomCVForce whose collective
+variables are these custom forces, RMSDForces or harmonic bonds, angles and periodic torsions (metadynamics, umbrella
+sampling) as well: each variable's value from its force's kernel, the expression's derivatives - its tabulated bias in
+them - in one thread on the device (OpenMM evaluates it on the host), the variables' forces scaled by them; beside the
+device's barostat its energy is taken at the trial and its forces after the choice. A force's
+updateParametersInContext (a bias table changed every few hundred steps) writes into the arrays the graphs hold - no
+capture again: DHFR with a two-variable bias updated every 500 steps 1477 ns/day (1581 with none; 797 on OpenMM's
+arrays), 1333 under NPT. Virtual
+sites (an average of two or three atoms, out of their plane, local coordinates of up to four atoms, a symmetry copy:
+TIP4P, OPC, TIP5P)
+are the loop's too - a site's force moved to its atoms, the site placed from them after the step - and the constraint
+components past a water or an X-H star run their kernels on the loop's arrays. A force outside the integration's force
+groups is no part of the loop's step. A CustomNonbondedForce beside the omm force (CHARMM's NBFIX, a soft-core alchemical term) is
+a pair kernel of the loop's, compiled from its expression and run over the engine's own list after the engine's pairs -
+per-particle and global parameters, computed values, tabulated functions, the switching function, up to 64
+interaction groups, the long-range correction in a barostat's move - where it is periodic with a cutoff within the omm force's and its exclusions are the
+omm force's exceptions. One whose every pair energy is A / r^12 - B / r^6 (CHARMM's NBFIX: a table by type), with the
+omm force's cutoff and switch and no interaction groups, is not a second kernel at all: its table goes into omm's own
+pair kernel with the omm force's Lennard-Jones term (up to 200 classes of atoms) - DHFR with every Lennard-Jones term
+in such a table 1676 ns/day (544 stepped by OpenMM's own; 1665 the plain system), ApoA1 560 (202; 580), NPT 1501.
+Any other: DHFR with a switched Lennard-Jones term over every pair 1063 (312 by OpenMM's own), ApoA1 347 (173); a few
+atoms against the rest (an interaction group: at most 128 such atoms, a pass of their own beside the engine's pairs,
+no list) 1686, ApoA1 562 (433). An Ewald tolerance under 1e-4 (the omm force's engine in
+double inside a mixed-precision context) is the loop's too: it takes the engine's forces and gives it its positions in
+double (DHFR at 2e-5: 407 ns/day against 404 - the engine's pairs in double are the step). A double-precision context is the loop's too -
+every force sum, the bonded terms and the custom kernels in double (the bonded and custom forces' parameters the
+single-precision values OpenMM's own kernels hold in any context): its step is the step on OpenMM's arrays to
+rounding (1e-14 nm in 12 steps; 1e-12 with centroid, CV and pair forces - `test_integrator.py`'s double). What stays on
+OpenMM's arrays: more than one omm force,
+a SymmetrySite beside a barostat (OpenMM's moves) - and what OpenMM evaluates with the host in every step (a CustomCVForce over other kinds of force,
+OpenMM's NonbondedForce, CustomGBForce, CustomHbondForce or CustomManyParticleForce, a CustomNonbondedForce without a
+periodic cutoff, another plugin's force) is stepped one
+step at a time.
+
+`omm_openmm.VerletIntegrator(0.002)` is the same kernel with no thermostat - OpenMM's VerletIntegrator's positions step
+for step (DHFR 1549 ns/day against 1242 with OpenMM's VerletIntegrator over omm's force, stock 698); its kinetic energy
+is the half-step velocities', ~1% from OpenMM's Verlet's.
+
+`omm_openmm.NoseHooverIntegrator(300, 1, 0.002)` (K, collision frequency 1/ps, ps; chain_length=3, num_mts=3,
+num_yoshida_suzuki=7) is OpenMM's NoseHooverIntegrator - one chain over every atom, its scheme and its chain's
+arithmetic - in the same kernel: the positions OpenMM's gives from the same state, step for step, at 1337 ns/day on DHFR
+against 671 with OpenMM's own over omm's force (stock 472). The chain's state is not kept in a checkpoint.
+
+`tune_list`: when the force's skin, skin_h and overflow were all left out (and there is no barostat), the run's first
+graphs are timed under list settings around the force's own choice - its skins scaled by 0.8 and 1.25, the overflow
+caps, then again around a best that moved - and the fastest kept: a few seconds of the run's own steps (a setting
+changes the list, not the forces), said once on stderr. A system still settling moves its atoms at another pace:
+`omm_openmm.tune_list(context)` after an equilibration times them again. The settings, and with
+them the forces' last digits, can then differ from run to run: `tune_list=False`, or settings given to the force, for
+runs that must repeat.
+
+OpenMM's LangevinMiddle scheme with its update fused into one kernel a constraint cluster (SETTLE for waters, SHAKE
+for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation included - replayed as one CUDA
+graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
+beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
+bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; with
+one of OpenMM's four Monte Carlo barostats (isotropic, anisotropic, membrane, flexible) its moves are made on the GPU
+inside the graphs (`barostat='device'`, below); with `barostat='openmm'` the step that
+moves the box is taken directly (OpenMM's barostat as ever) and the steps between are one graph; anything else
+(another plugin's force) and it steps one at a time OpenMM's way, the forces' updates included.
+
+The barostat on the device: OpenMM's barostats' move - an axis chosen (the anisotropic and membrane ones'), a volume
+change drawn, each molecule moved rigidly by its centre, accepted on dE + P dV - tension dA - N kT ln(V'/V), the
+largest change adapted an axis to accept a quarter to three quarters, each barostat's own rules - with no host in it. The trial's energy and forces come from omm's pairs and mesh alone, on the list as it
+stands (rebuilt just before, and a trial whose change the list's skins do not cover is not taken): the bonded terms
+are inside molecules, which do not change. An accepted move's step integrates from the trial's forces; a rejected
+one's from the forces it had. The System's barostat object is read for its pressure, temperature (the context's
+parameters, as they are at each `step()` call), frequency and seed, and its own moves are called only where a
+call ends before any graph (a parameter or positions set every step or two), and once after its frequency changes;
+`omm_openmm.barostat_state(context)` gives the moves tried and accepted and the last move. Taken when the System
+has one omm force (whole in the integration's force groups), a CustomExternalForce only in omm-md's loop, and every angle,
+torsion and compound bond inside one of OpenMM's molecules (a move keeps a molecule rigid and evaluates no bonded term
+again) - virtual sites move with their
+molecules (a TIP4P-Ew box: 1179 ns/day against 966, NVT 1270) - otherwise the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
+cuPotential with its own barostat 1312); ApoA1 498 against 435 (465), Cellulose 128.8 against 117.1 (131.6), STMV
+53.4 against 48.3 (51.1); DHFR under the anisotropic, membrane and flexible barostats 1397, 1398 and 1427 against
+1142, 1145 and 1009 (the flexible one moving molecules rigidly, its default; a trial that shears the box past what the
+list's skins cover, or out of reduced form, is not taken). The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
+context's at the two states (exact in double precision), and the positions 42 steps on - through an accepted move or a
+rejected one - to rounding (test_integrator.py's barostat-move, which also holds each barostat's scales, area change
+and choice to OpenMM's rule); the density over 400 ps of DHFR 1023.2 kg/m^3 +- 0.3 against 1022.6-1023.2 with OpenMM's
+moves (anisotropic 1023.9 +- 0.4 against 1023.5 +- 0.7, membrane 1022.5 +- 0.7 against 1023.2 +- 0.5). Under OpenMM's own integrators, or `barostat='openmm'`, a move scales
+the molecules on the GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a
+protein's chain).
+Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
+step. Mixed or double precision; seed 0 is a fresh seed, as OpenMM's.
+
+Constraints: waters (SETTLE) and X-H stars (SHAKE) in the unit kernel; anything else - AllBonds' chains, HAngles'
+triangles - a block a connected component, its constraints solved inside the kernel (CCMA's approximate inverse,
+computed once on the host, at the first step - from the structure's angles where a ring's are not the force field's; every pass and its convergence test on the GPU, where OpenMM's reads back each iteration).
+OpenMM's positions step for step under Verlet, the constraints to the tolerance (down to 1e-10), and on DHFR
+
+| ns/day, LangevinMiddle | omm's integrator | OpenMM's, over omm's force |
+|---|---:|---:|
+| AllBonds, 2 fs | 649 | 371 |
+| HAngles, 2 fs | 597 | 343 |
+| AllBonds, 4 fs, hydrogens 1.5 amu | 1035 | 697 |
+| HAngles, 4 fs, hydrogens 1.5 amu | 892 | 583 |
+
+(ApoA1 AllBonds 307 against 217, Cellulose AllBonds 123 against 77, STMV AllBonds 48 against 31.) A component that
+fits one block's shared memory (about 5,800 atoms under AllBonds on an A100) is solved in that block; a larger one - a
+chain past ~370 residues, STMV's 30,327-atom RNA - by the same passes as kernels over the whole GPU
+(`constraint_kernel='auto'`; `'block'` or `'grid'` for one of them). (The seconds a Context with HAngles takes to make
+are OpenMM's own constraint setup, with any integrator.)
+
+What its step kernel does not take - single precision, a context over
+several GPUs, a platform other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead, the
+same scheme and settings, with the reason printed once (test_integrator.py's not-native: the same dynamics as
+OpenMM's integrator to the forces' summation order). The NoseHooverIntegrator takes the same constraints (DHFR
+AllBonds 596-662 ns/day against 303 with OpenMM's NoseHooverIntegrator over omm's force, HAngles 549-624 against 286).
+
+On a platform other than CUDA (OpenMM's minimizer moves to Reference when a clashing start's forces are too large for
+mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. The
+NonbondedForce's Ewald error tolerance is taken as a bound on the forces' relative error, and omm chooses its split and
+window to stay under it (DHFR against PME in double, ns/day with omm's integrator; stock OpenMM at the same tolerance
+beside):
+
+| tolerance | omm error | omm | stock error | stock |
+|---|---:|---:|---:|---:|
+| 5e-4 (OpenMM's default) | 3.1e-4 | 1506 | 6.3e-4 | 661 |
+| 3e-4 | 2.0e-4 | 1505 | 3.8e-4 | 657 |
+| 2e-4 | 1.2e-4 | 1467 | 2.6e-4 | 636 |
+| 1.2e-4 | 7.2e-5 | 1462 | 1.6e-4 | 623 |
+
+Under 1e-4 it is double precision's (below), and under 1e-7 OpenMM's own kernel's. A reciprocal-space force group of its own
+(multiple-time-step integrators) and `setIncludeDirectSpace(false)` are taken as OpenMM takes them, with one difference
+to know: omm's two parts are its own split, not OpenMM's erfc one, so each group's forces and energy are omm's (its
+reciprocal part is 4% of DHFR's force where OpenMM's is 9%) and only their sum matches OpenMM's. The self and
+background energies go with the reciprocal group and the dispersion correction with the direct one, as in OpenMM. OpenMM's LJ switching function is taken as OpenMM computes it (and its dispersion correction through
+the switch). So are global parameters and parameter offsets (alchemical regions: Context.setParameter between steps,
+under omm's integrator too), with OpenMM's own rule for the dispersion correction - kept at the parameters the context
+was made with through setParameter, recomputed on an update - and NonbondedForce's updateParametersInContext: in
+Python, change the NonbondedForce omm's was made from and call `omm_openmm.updateParametersInContext(force, context)`.
+Past OpenMM's own, it takes exceptions added, removed or moved to other particles, the engine built again for them at
+the next evaluation; OpenMM's kernel refuses those, and so does omm wherever OpenMM's kernel computes the force (other
+platforms, accuracy past omm's reach).
+`openmm/test_parity.py` holds each NonbondedForce setting omm takes to stock OpenMM's PME in double.
+
+From omm/relax/README.md, section "Against AlphaFold's own" (the notes under the table):
+
+(5CAJ's minimizations spread on both sides. Eight runs each of one prediction: here -6083 kcal/mol at 0.022-0.024 A
+from AlphaFold's relaxed (five) or -6048 at 0.061-0.062 (three); AlphaFold's own eight -6059 to -6092, 0.046-0.076 A
+from that same relaxed structure.)
+
+At ColabFold's looser tolerance the same holds against its fork (heavy atoms 0.057-0.11 A where its runs differ by
+0.08-0.14). An 816-residue prediction that does not relax clean takes all three passes on both sides (violations left:
+9 here, 14 AlphaFold's; 11 s against 77 s, measured with the host minimizer and hydrogen placement this one replaced). With the minimizer capped (`--max-iterations=20`) the outer loop runs as
+AlphaFold's (2-3 passes, 6-13 residues released) and both land in the same wide spread.
+
+The force field is exact: on AlphaFold's own cleaned structures every term count matches `createSystem`'s and the
+forces agree to 2e-9 (4e-10 with disulfides; `test_ff.cpp` against `af2_terms.py`). The violation check gives the same
+residues as AlphaFold's on every structure tried, raw predictions with violations included.
+
+Not the same: AlphaFold run with `use_gpu=True` minimizes with OpenMM's GPU minimizer (CommonMinimizeKernel), a
+different implementation; this one follows the CPU platform's. A system with an exception further than 128 atoms
+apart in order (a disulfide) is handled exactly but outside the mask.
+
+From omm/relax/README.md, section "On the GPU":
+
+## On the GPU
+
+Everything per evaluation and per iteration is on the device; the host keeps liblbfgs's control flow and a few
+scalars.
+
+- **The energy** (`relax_gpu.cuh`): every nonbonded pair once, over tiles of 32 x 32 atoms, a warp a row of up to
+  three tiles - positions in float relative to each 32-atom block's first (as exact as a double difference rounded to
+  float), the j forces passed lane to lane by shuffle, a row's i forces added once. The bonded terms, the far
+  exceptions, the restraints and the constraint springs in one kernel on a second branch of the evaluation's graph,
+  beside the pairs. On an A100 the pair kernel is 15 us at 1,170 atoms and 123 us at 7,516 (28 M pairs); the forces
+  agree with the host's double to 2e-6 relative.
+- **L-BFGS** (`lbfgs_gpu.cuh`): liblbfgs's algorithm - its line search, tests and constants - with every vector on the
+  device. A trial (x = xp + step d, the energy, g, g.d) is one graph; an iteration's update (s, y, the norms, the
+  two-loop recursion in its compact form: one pass for every dot product it takes, the recursion on scalars, one pass
+  for the direction; a cooperative kernel) is another, with the next line search's first trial at step 1 in the same
+  graph, taken back if the tests stop the run. The kernels read and write their scalars in pinned host memory.
+  Against host liblbfgs on the same energy: the same evaluations and energies to the printed digit, the same
+  positions to 1e-4 A (the dot products sum in another order).
+- **The hydrogens** (`cleanup.h`): Modeller's force field over every pair with a hydrogen within 1 nm (tiles beyond
+  the cutoff skipped by their bounding boxes) and its 50 L-BFGS iterations, on the same two kernels and minimizer.
+- **The violation check**: the clash test (every atom pair of every residue pair, in double) a thread a residue pair;
+  the same residues as the host's on every structure tried.
+
+Left on the host: PDB text, the bookkeeping that builds the system and places the hydrogens' starts (strings
+interned, ~1-14 ms), the OXT's soft minimization (a few atoms), the final SHAKE (under 0.3 ms), the outer loop. An
+evaluation inside the minimizer costs 82 us at 1,170 atoms and 206 us at 7,516, everything included; the
+stiffening passes of OpenMM's constraint scheme set how many there are (250-1,600 a relax on the targets above).
+The run is not bit-reproducible: forces are summed by atomics, and the hydrogens' capped minimization amplifies the
+last bits (three runs of one input, one seed: heavy atoms 0.001-0.006 A apart, inside AlphaFold's own spread).
+
+From omm/relax/README.md, section "Files":
+
+## Files
+
+- `gen_amber99sb.py` -> `amber99sb.inc`; `gen_af2_violations.py` -> `af2_violations.inc` (generated, not edited)
+- `relax.h` (structure, force field, host energy), `cleanup.h`, `relax_gpu.cuh`, `lbfgs_gpu.cuh`, `minimize.h`, `violations.h`, `pipeline.h`
+- `relax_main.cu` (`omm-relax`), `relax_lib.cu` (what cf-af2 links)
+- `af2_reference.py` (AlphaFold's relax, the reference), `af2_terms.py` (its cleaned structure and OpenMM's energies),
+  `test_ff.cpp`, `test_clean.cu`, `test_gpu.cu`, `test_relax.cu`

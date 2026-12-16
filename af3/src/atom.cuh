@@ -5,6 +5,7 @@
 #include "pairtrack.cuh"
 #include "boltz_conditioning.cuh"
 #include "../../plm/esm2.cuh"
+#include "../../plm/export.cuh"
 
 // The adaptive LayerNorm's two forms: AlphaFold 3's sigmoid(scale) * LN(x; eps 1e-5) + shift, and chai-1's
 // (scale + 1) * LN(x; eps 0.1) + shift (af3-any-model diffusion_transformer.py's chai adaLN: the conditioning is
@@ -234,6 +235,9 @@ inline void adaCond(const float* cond, size_t rows, int C, int condC, const std:
   linear<float, float>(cn, scale, rows, condC, C, w + "SingleCondScaleWeights");
   addBiasRowsK<true><<<blocks((C & 3) == 0 ? (rows * (C >> 2)) : (rows * C)), 256, 0, STREAM>>>(scale, W(w + "SingleCondScaleBias"), rows, C);
   linear<float, float>(cn, shift, rows, condC, C, w + "SingleCondBias");
+  // helico: the shift's own bias (its norm_s bias's shift half, which folds into nothing else)
+  if (hasW(w + "SingleCondShift"))
+    addBiasRowsK<false><<<blocks((C & 3) == 0 ? (rows * (C >> 2)) : (rows * C)), 256, 0, STREAM>>>(shift, W(w + "SingleCondShift"), rows, C);
 }
 // The key side's scale and shift are per ATOM (a key row is a gathered query row), so they are
 // computed over the query rows and the block gathers the projected keys and values instead.
@@ -1293,7 +1297,7 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   size_t qRows = (size_t)sh.subsets * sh.queries, kRows = (size_t)sh.subsets * sh.keys;
   Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2k = gatherOf("batch.queriesToKeys");
   if ((size_t)t2q.count != qRows || (size_t)q2k.count != kRows) {
-    fprintf(stderr, "atom gathers %d/%d against %zu/%zu rows\n", t2q.count, q2k.count, qRows, kRows); exit(1);
+    fprintf(stderr, "atom gathers %d/%d against %zu/%zu rows\n", t2q.count, q2k.count, qRows, kRows); lfExit(1);
   }
   float* cond = perAtomConditioning(refPrefix, (int)atoms);
   o.qCond = scratch<float>(E + ".qCond", qRows * C);
@@ -1454,7 +1458,8 @@ __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ 
     double val = improperDihedralB(b0, b1, b2) - ideal;
     double mid = __shfl_sync(~0u, val, 3, 4);
     if (a < 3) {
-      double derivative = (val * val - mid * mid) * invStep;
+      // (the angle's change taken the short way round: atan2 jumps by 2 pi at 180 degrees)
+      double derivative = 2 * mid * remainder(val - mid, 6.283185307179586) * invStep;
       if (isfinite(derivative)) g += derivative;
     }
   }
@@ -1501,10 +1506,10 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   if (atomPositions) {
     // the start, the positions (and optional chirality gradients) gathered to queries, their three-row projections,
     // the query mask and the add, in one pass (a K = 3 GEMM wrote its whole output at a fraction of the bandwidth)
-    if (lenW(E + ".atomPositionsToFeatures") != (size_t)3 * C) { fprintf(stderr, "encoder: positions projection is not 3 x C\n"); exit(1); }
+    if (lenW(E + ".atomPositionsToFeatures") != (size_t)3 * C) { fprintf(stderr, "encoder: positions projection is not 3 x C\n"); lfExit(1); }
     float* grads = nullptr;
     if (chiral) {
-      if (!M.has("chiral.centers")) { fprintf(stderr, "this bundle reads chirality centres the input lacks: export it again\n"); exit(1); }
+      if (!M.has("chiral.centers")) { fprintf(stderr, "this bundle reads chirality centres the input lacks: export it again\n"); lfExit(1); }
       const Chirality& ch = chirality(atoms);
       grads = scratch<float>("enc.chiralGrads", atoms * NS * 3);
       if (CHIRALITY.ns < NS) {
@@ -1634,7 +1639,7 @@ __global__ void gatherEsmRowsK(const float* rows, const int* tokenRow, float* ou
   int token = (int)(t / E), r = tokenRow[token];
   out[t] = r < 0 ? 0.f : rows[(size_t)r * E + t % E];
 }
-inline float* esmEmbeddings(int tokens, int& E) {
+inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   esm2::Tower tw = esm2::tower();
   E = tw.C;
   const int* ids = M.i("esm.ids"); const int* lens = M.i("esm.chainLengths"); size_t chains = M.len("esm.chainLengths");
@@ -1649,11 +1654,12 @@ inline float* esmEmbeddings(int tokens, int& E) {
     esm2::embedChain(tw, d, L, rows + row * E);
     row += L; at += L + 2;
   }
+  if (!plmOut.empty()) savePlmRows(plmOut, rows, E, std::vector<int>(lens, lens + chains), false);
   float* out = scratch<float>("esm.emb", (size_t)tokens * E);
   gatherEsmRowsK<<<blocks((size_t)tokens * E), 256, 0, STREAM>>>(rows, Idev("esm.tokenRow"), out, tokens, E);
   return out;
 }
-inline float* buildTargetFeat() {
+inline float* buildTargetFeat(const std::string& plmOut = {}) {
   int tokens = (int)M.meta("batch.tokens");
   if (M.flag("trunk.dialect.chaiTokenEmbedding")) {
     // s_cat = [pooled atoms (384) | token features (384)]; the trunk's target_feat = s_cat W_trunk and the
@@ -1671,9 +1677,9 @@ inline float* buildTargetFeat() {
       esm = Fdev("batch.esmEmbeddings"); E = (int)(M.len("batch.esmEmbeddings") / tokens);
     } else {
       // ESM2 3B here (plm/esm2.cuh): each protein chain alone, its rows gathered onto the tokens, zeros elsewhere
-      if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); exit(1); }
-      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-bundle=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); exit(1); }
-      esm = esmEmbeddings(tokens, E);
+      if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); lfExit(1); }
+      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-weights=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
+      esm = esmEmbeddings(tokens, E, plmOut);
     }
     linear<float, float>(esm, feat, tokens, E, C, P + "esmWeights", false, 1.f);
     releaseScratch({ "esm2.", "esm." });
@@ -1692,13 +1698,13 @@ inline float* buildTargetFeat() {
   }
   if (M.flag("trunk.dialect.targetFeatAtomOnly")) {
     const std::string S = "targetFeat.encoder.targetFeatSum.";
-    if (!hasW(S + "resType")) { fprintf(stderr, "atom-only target_feat without its six summed terms\n"); exit(1); }
+    if (!hasW(S + "resType")) { fprintf(stderr, "atom-only target_feat without its six summed terms\n"); lfExit(1); }
     EncoderOut e = atomEncoder("targetFeat.encoder", "targetFeat.reference", nullptr, nullptr, nullptr);
     int C = 384;
     const double methodValue = M.meta("batch.methodId", 1);
     if (!std::isfinite(methodValue) || methodValue != std::floor(methodValue) || methodValue < 0 ||
-        methodValue >= M.len(S + "method") / C) {
-      fprintf(stderr, "invalid Boltz-2 batch.methodId %.17g\n", methodValue); exit(1);
+        methodValue >= lenW(S + "method") / C) {
+      fprintf(stderr, "invalid Boltz-2 batch.methodId %.17g\n", methodValue); lfExit(1);
     }
     const int methodId = (int)methodValue;
     float* tf = scratch<float>("targetFeat", (size_t)tokens * C);

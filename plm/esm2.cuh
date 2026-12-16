@@ -11,7 +11,7 @@
 // [in, out] int8 with a float32 scale per output channel, kept RESIDENT as their codes (2.7 GB, not 11) and each
 // expanded to float16 for its GEMM; biases and norms float16. q, k and v are three matrices there, expanded side
 // by side into one [in, 3C] so the attention's projection stays one GEMM.
-// Loaded under `e/` (Model::loadBundle(dir, "e", nullptr, "", "esm2/blocks/")).
+// Loaded under `e/` (Model::loadBundle(dir, "e", nullptr, "esm2/blocks/")).
 #pragma once
 #include "../af3/src/common.cuh"
 
@@ -36,10 +36,10 @@ __global__ void layerNormK(const float* x, float* y, int rows, int C, const floa
   const float* xr = x + (size_t)row * C;
   float s = 0; for (int c = lane; c < C; c += 32) s += xr[c];
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float mean = s / C, v = 0;
+  float mean = __fdividef(s, (float)C), v = 0;
   for (int c = lane; c < C; c += 32) { float d = xr[c] - mean; v += d * d; }
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-  float inv = rsqrtf(v / C + 1e-5f);
+  float inv = rsqrtf(__fdividef(v, (float)C) + 1e-5f);
   for (int c = lane; c < C; c += 32) y[(size_t)row * C + c] = (xr[c] - mean) * inv * scale[c] + offset[c];
 }
 __global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
@@ -73,7 +73,7 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
 }
 // rotary on q and k inside the packed [rows, 3C] buffer: channel d with d + 32 of each 64-wide head
 __device__ __constant__ float ESM2_INV_FREQ[32] = {
-  0x1.000000p+0f,  0x1.800000p-1f,  0x1.1fe000p-1f,  0x1.afc000p-2f,
+  0x1.000000p+0f,  0x1.800000p-1f,  0x1.200000p-1f,  0x1.afc000p-2f,
   0x1.43c000p-2f,  0x1.e5c000p-3f,  0x1.6c4000p-3f,  0x1.110000p-3f,
   0x1.998000p-4f,  0x1.334000p-4f,  0x1.ccc000p-5f,  0x1.598000p-5f,
   0x1.030000p-5f,  0x1.848000p-6f,  0x1.234000p-6f,  0x1.b50000p-7f,
@@ -143,12 +143,12 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
       #pragma unroll
       for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o));
       if (threadIdx.x == 0) red[0] = v; }
-    __syncthreads(); m = red[0];
+    __syncthreads(); m = red[0]; __syncthreads();
     float sum = 0;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int j = threadIdx.x + k * 256;
-      if (j < rows) { float e = expf(sv[k] - m); sv[k] = e; sum += e; }
+      if (j < rows) { float e = __expf(sv[k] - m); sv[k] = e; sum += e; }
     }
     #pragma unroll
     for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
@@ -159,7 +159,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
       for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
       if (threadIdx.x == 0) red[0] = v; }
     __syncthreads();
-    float inv = 1.f / red[0];
+    float inv = __fdividef(1.f, red[0]);
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int j = threadIdx.x + k * 256;
@@ -176,14 +176,14 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); if (threadIdx.x == 0) red[0] = v; }
   __syncthreads(); m = red[0]; __syncthreads();
   float sum = 0;
-  for (int j = threadIdx.x; j < rows; j += blockDim.x) { float e = expf(s[j] - m); s[j] = e; sum += e; }
+  for (int j = threadIdx.x; j < rows; j += blockDim.x) { float e = __expf(s[j] - m); s[j] = e; sum += e; }
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = sum;
   __syncthreads();
   if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.f;
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o); if (threadIdx.x == 0) red[0] = v; }
   __syncthreads();
-  float inv = 1.f / red[0];
+  float inv = __fdividef(1.f, red[0]);
   for (int j = threadIdx.x; j < rows; j += blockDim.x) s[j] *= inv;
 }
 __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
@@ -252,15 +252,27 @@ inline const float* qkvBias(int layer, int C) {
   return b;
 }
 
-// one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm
-inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out) {
+// one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm - or, with
+// state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
+inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1) {
   int R = n + 2, C = t.C;
   float* x = scratch<float>("esm2.x", (size_t)R * C);
   float* xn = scratch<float>("esm2.xn", (size_t)R * C);
   float* qkv = scratch<float>("esm2.qkv", (size_t)R * 3 * C);
   float* ctx = scratch<float>("esm2.ctx", (size_t)R * C);
   float* h = scratch<float>("esm2.h", (size_t)R * t.ffn);
-  float* S = scratch<float>("esm2.scores", (size_t)t.heads * R * R);
+  // 🔴 the attention scores a GROUP of heads at a time, as many as fit what is free (each head's arithmetic is the same
+  // either way): all forty at once are 160 bytes a residue pair, 64 GB for one 20,000-residue chain, and chai-1's fold
+  // ran out there before the fit check could refuse it - a 4,000-residue chain is 2.6 GB of them (2026-12-01)
+  int group = t.heads;
+  {
+    size_t f, tt; deviceMemInfo(&f, &tt);
+    for (auto& [name, slot] : SCRATCH) if (name == "esm2.scores") f += slot.second;
+    const size_t perHead = (size_t)R * R * 4, keep = spareKept(tt, 20);
+    const size_t room = f > keep ? f - keep : 0;
+    group = (int)std::max<size_t>(1, std::min<size_t>(t.heads, room / 2 / perHead));
+  }
+  float* S = scratch<float>("esm2.scores", (size_t)group * R * R);
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esm2.rope", (size_t)R * 64));
   esm2RopeTableK<<<blocks((size_t)R * 32), 256, 0, STREAM>>>(cosSin, R);
   embedK<<<blocks((size_t)R * C), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
@@ -268,6 +280,10 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
   size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
   size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
+  auto stateOut = [&] {      // (the residues' rows, BOS and EOS dropped)
+    CK(cudaMemcpyAsync(out, x + C, (size_t)n * C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  };
+  if (state == 0) { stateOut(); return; }
   for (int l = 0; l < t.layers; ++l) {
     auto N = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
     layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("attn_norm", "scale")), Wf(N("attn_norm", "offset")));
@@ -275,11 +291,14 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     biasK<<<blocks(r3cVec), 256, 0, STREAM>>>(qkv, qkvBias(l, C), R, 3 * C);
     ropeK<<<blocks((size_t)R * t.heads * 32), 256, 0, STREAM>>>(qkv, cosSin, R, t.heads, C);
     // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
-    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, R, R, 64, &one, qkv + C, 3 * C, 64, qkv, 3 * C, 64, &zero,
-                                 S, R, (long long)R * R, t.heads));
-    softmaxK<<<(unsigned)(t.heads * R), 256, 0, STREAM>>>(S, R, 0.125f);
-    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, R, R, &one, qkv + 2 * C, 3 * C, 64, S, R,
-                                 (long long)R * R, &zero, ctx, C, 64, t.heads));
+    for (int h0 = 0; h0 < t.heads; h0 += group) {
+      const int g = std::min(group, t.heads - h0), o = h0 * 64;
+      CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, R, R, 64, &one, qkv + C + o, 3 * C, 64, qkv + o, 3 * C, 64, &zero,
+                                   S, R, (long long)R * R, g));
+      softmaxK<<<(unsigned)(g * R), 256, 0, STREAM>>>(S, R, 0.125f);
+      CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, R, R, &one, qkv + 2 * C + o, 3 * C, 64, S, R,
+                                   (long long)R * R, &zero, ctx + o, C, 64, g));
+    }
     gemm(ctx, { N("attn_out", "weights") }, x, R, C, C, 1.f);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(N("attn_out", "bias")), R, C);
     layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("ffn_norm", "scale")), Wf(N("ffn_norm", "offset")));
@@ -287,6 +306,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     biasGeluK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(N("fc1", "bias")), R, t.ffn);
     gemm(h, { N("fc2", "weights") }, x, R, t.ffn, C, 1.f);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(N("fc2", "bias")), R, C);
+    if (l + 1 == state) { stateOut(); return; }
   }
   // the final LayerNorm over the residues only (BOS and EOS dropped)
   layerNormK<<<(n + 7) / 8, 256, 0, STREAM>>>(x + C, out, n, C, Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"));

@@ -12,12 +12,19 @@ work here and the traps that cost time more than once.
 - **No JavaScript; Python only for gates and tools.** The JavaScript a port is compared against is LocalFold's
   (`tools/native-ref/`, `npm run test:featurise` there, and RFD4-Proteina's byte-for-byte gate on its
   `opus-55-opt`); `rfd4p/gate.py` here folds RFD4-Proteina natively.
-- **`cpp/` is shared with colabfold-metal, byte for byte, at the same paths**: the featurisers, the weight fetcher,
-  the host headers Metal includes. A change to it is made in both repositories (`diff` the two trees before
-  committing). So are `af2/gate.py`, `ef2/gate.py`, `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`,
-  `served.py` and `gate_baseline.py`, which Metal runs as they are.
-- **Generated, not edited:** `cpp/featurise/tables.inc`, `dialects.inc`, `bundles.inc` and `crosslinkers.inc` are
-  written by LocalFold's `tools/gen-native-featuriser-tables.mjs`, whose staleness gate is there.
+- **`cpp/` is sokrypton/colabfold-cpp (public), a git SUBMODULE here and in colabfold-metal** - the featurisers, the
+  weight fetcher, the host headers; one copy (a subtree on 2026-12-04, a submodule since). Clone with `--recursive`, or
+  `git submodule update --init`; `build.sh` refuses an empty `cpp/`. To change it: commit INSIDE `cpp/` (a branch, not
+  the detached HEAD), `dev/check_cpp.sh push`, commit the pin here, then `dev/check_cpp.sh pull` and commit the pin in
+  colabfold-metal. `dev/check_cpp.sh` alone fails unless `cpp/` is checked out at the pinned commit, clean, and that commit is
+  colabfold-cpp's main - run it before pushing. A Colab tarball is `git ls-files --recurse-submodules | tar -cf - -T -`.
+- **Still shared by hand, byte for byte:** `af2/gate.py` (whose header differs on the Metal side), `ef2/gate.py`,
+  `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`, `served.py` and `gate_baseline.py`, which Metal runs as they are -
+  a change to one is made in both repositories (`diff` them before committing).
+- **The featuriser's tables are colabfold-cpp's:** `cpp/featurise/tables.inc` and `dialects.inc` are edited there
+  (`featurise/check_dialects.py` holds the dialects to af3-any-model's `model_config.py`), `crosslinkers.inc` is
+  generated there from af3-any-model (`featurise/gen_crosslinkers.py`). Nothing downstream writes them: LocalFold's
+  `tools/check-native-tables.mjs` holds the web's copies to `featurise dump-tables` (cpp/README.md).
 - **Weights:** `~/.cache/localfold`, or `--weights-dir`, for every binary and both backends.
 - **A change is gated here, then LocalFold bumps its `cuda/` pin** and runs `npm run test:native`,
   `test:featurise` and `test:standalone` against it.
@@ -26,7 +33,7 @@ work here and the traps that cost time more than once.
 
 `python3 <port>/gate.py` for af3, af2, ef2 and bioemu2: every case against its crystal and this A100's baseline,
 and every case again on one resident server (`served`). `python3 rfd4p/gate.py`: forty RFD4-Proteina jobs from the
-published int8 bundle (`--int8=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
+published int8 bundle (`--weights=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
 holds its signature, and twenty-three refusals. `bash grad/run_gates.sh` for training (hours).
 `--write` re-records a baseline after a deliberate change - only then.
 

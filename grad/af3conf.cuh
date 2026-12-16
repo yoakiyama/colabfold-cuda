@@ -102,14 +102,14 @@ __global__ void confPairInitBwdWK(const real* d, const int* bin, const real* sq,
       if (dWdist) sd += g * sqrt(sq[ij] + (real)1e-10);
     }
   if (c >= C) return;
-  for (int b = 0; b < bins; ++b) if (acc[b * 128 + tc] != 0) atomicAdd(&dWd[(size_t)b * C + c], acc[b * 128 + tc]);
-  if (dWdist) atomicAdd(&dWdist[c], sd);
+  for (int b = 0; b < bins; ++b) if (dWd && acc[b * 128 + tc] != 0) addFxT(&dWd[(size_t)b * C + c], acc[b * 128 + tc]);
+  if (dWdist) addFxT(&dWdist[c], sd);
 }
 inline void confPairInitBwdW(const real* d, const int* bin, const real* sq, const real* pm, real* dWd, real* dWdist, int n, int C, int bins) {
   const size_t smem = (size_t)bins * 128 * sizeof(real);
   static bool attr = false;
   if (!attr) { GK(cudaFuncSetAttribute(confPairInitBwdWK, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024)); attr = true; }
-  confPairInitBwdWK<<<dim3(432, (C + 127) / 128), 128, smem, STREAM>>>(d, bin, sq, pm, dWd, dWdist, n, C, bins);
+  { FxScope fxs({{dWd, (size_t)bins * C}, {dWdist, (size_t)C}}); confPairInitBwdWK<<<dim3(432, (C + 127) / 128), 128, smem, STREAM>>>(d, bin, sq, pm, dWd, dWdist, n, C, bins); }
 }
 __global__ void clampFwdK(const real* x, real* y, real lim, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -133,8 +133,7 @@ __global__ void reembedTermsK(real* pair, const real* bonds, const real* orders,
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * C) return;
   int c = t % C; size_t ij = t / C;
-  int o = orders ? (int)orders[ij] : 0;
-  if (o < 0 || o >= 7) o = 0;
+  int o = orders ? bondTypeRow((int)orders[ij]) : 0;
   pair[t] += (bonds ? bonds[ij] * wb[c] : 0) + wbt[(size_t)o * C + c] + un[c];
 }
 // (a block a slab of pairs and of 128 channels, the 7 bond types' sums in shared memory: one thread a channel over all
@@ -149,15 +148,14 @@ __global__ void reembedTermsBwdK(const real* d, const real* bonds, const real* o
   real sb = 0, su = 0;
   for (size_t ij = i0; ij < i1; ++ij) {
     real g = d[ij * C + c];
-    int o = orders ? (int)orders[ij] : 0;
-    if (o < 0 || o >= 7) o = 0;
+    int o = orders ? bondTypeRow((int)orders[ij]) : 0;
     acc[o][tc] += g;
     if (bonds) sb += bonds[ij] * g;
     su += g;
   }
-  for (int o = 0; o < 7; ++o) if (acc[o][tc] != 0) atomicAdd(&dwbt[(size_t)o * C + c], acc[o][tc]);
-  if (bonds) atomicAdd(&dwb[c], sb);
-  atomicAdd(&dun[c], su);
+  for (int o = 0; o < 7; ++o) if (dwbt && acc[o][tc] != 0) addFxT(&dwbt[(size_t)o * C + c], acc[o][tc]);
+  if (bonds && dwb) addFxT(&dwb[c], sb);
+  if (dun) addFxT(&dun[c], su);
 }
 // pair[i, j] += a[i] * b[j] (by channel), and back
 __global__ void outerRowsK(const real* a, const real* b, real* out, int n, int C) {
@@ -541,7 +539,7 @@ inline void confidenceBackward(ConfidenceHead& h, const ConfidenceSave& s, const
   confPairInitBwdLRK<<<blocks((size_t)n * h.C), 256, 0, STREAM>>>(dz, dl, dr, n, h.C);
   if (h.reembed) {
     confPairInitBwdW(dz, s.bin, s.sq, pairMask, h.distW.g, nullptr, n, h.C, h.bins);
-    reembedTermsBwdK<<<dim3(432, (h.C + 127) / 128), 128, 0, STREAM>>>(dz, cb.bonds, cb.orders, h.bondW.g, h.bondType.g, h.unspecified.g, nn, h.C);
+    { FxScope fxs({{h.bondW.g, h.bondW.n}, {h.bondType.g, h.bondType.n}, {h.unspecified.g, h.unspecified.n}}); reembedTermsBwdK<<<dim3(432, (h.C + 127) / 128), 128, 0, STREAM>>>(dz, cb.bonds, cb.orders, h.bondW.g, h.bondType.g, h.unspecified.g, nn, h.C); }
     if (cb.pairTermBackward) cb.pairTermBackward(dz);
     {
       Scratch sc;
@@ -593,8 +591,10 @@ inline void confidenceBackward(ConfidenceHead& h, const ConfidenceSave& s, const
     real* ones = ARENA.get(n); GK(cudaMemcpy(ones, one.data(), n * sizeof(real), cudaMemcpyHostToDevice));
     real* cl = ARENA.zeros(h.C); real* cr = ARENA.zeros(h.C);
     mmAT(ones, dl, cl, n, 1, h.C, 0); mmAT(ones, dr, cr, n, 1, h.C, 0);    // (the column sums)
-    axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g, cl, v, h.C); axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g + h.C, cl, v, h.C);
-    axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g, cr, v, h.C); axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g + h.C, cr, v, h.C);
+    if (h.absL.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g, cl, v, h.C);
+    if (h.absL.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g + h.C, cl, v, h.C);
+    if (h.absR.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g, cr, v, h.C);
+    if (h.absR.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g + h.C, cr, v, h.C);
     double dv = dot(cl, h.absL.w, h.C) + dot(cl, h.absL.w + h.C, h.C) + dot(cr, h.absR.w, h.C) + dot(cr, h.absR.w + h.C, h.C);
     extraMean = -dv * s.gt.istd; extraIstd = -dv * s.gt.mean;
   }

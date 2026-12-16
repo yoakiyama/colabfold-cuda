@@ -276,7 +276,7 @@ __global__ void reembedPairK(float* pair, const float* left, const float* right,
     size_t c4 = (size_t)(C >> 2), ij = t4 / c4;
     int c = (int)(t4 % c4) << 2, i = (int)(ij / n), j = (int)(ij % n);
     int bin = bins[ij];
-    int o = orders ? (int)orders[ij] : 0;
+    int o = orders ? boltzBondType((int)orders[ij]) : 0;
     if (o < 0 || o >= 7) o = 0;
     float pm = pairMask[ij], bnd = bonds ? bonds[ij] : 0.f;
     float4 r = *(const float4*)(right + (size_t)i * C + c), l = *(const float4*)(left + (size_t)j * C + c);
@@ -298,7 +298,7 @@ __global__ void reembedPairK(float* pair, const float* left, const float* right,
   if (t >= end) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
   int bin = bins[ij];
-  int o = orders ? (int)orders[ij] : 0;
+  int o = orders ? boltzBondType((int)orders[ij]) : 0;
   if (o < 0 || o >= 7) o = 0;
   float v = right[(size_t)i * C + c] + left[(size_t)j * C + c] + Wd[(size_t)bin * C + c] * pairMask[ij]
           + (bonds ? bonds[ij] * wBond[c] : 0.f) + wBondType[(size_t)o * C + c] + unspecified[c];
@@ -369,7 +369,7 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
   if (p16) layerNorm2<__nv_bfloat16, __nv_bfloat16>(reinterpret_cast<const __nv_bfloat16*>(trunkPair),
                                                     reinterpret_cast<__nv_bfloat16*>(pair), pairs, C, R + "zNormScale", R + "zNormOffset");
   else layerNorm2<float, float>(trunkPair, pair, pairs, C, R + "zNormScale", R + "zNormOffset");
-  if (lenW(R + "relPosProject") != (size_t)139 * C) { fprintf(stderr, "relPosProject is not 139 x %d\n", C); exit(1); }
+  if (lenW(R + "relPosProject") != (size_t)139 * C) { fprintf(stderr, "relPosProject is not 139 x %d\n", C); lfExit(1); }
   WITH_PT(p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(
     Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(R + "relPosProject"), pair, n, C, 32, 2));
@@ -386,7 +386,7 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
        (long long)n * C, 4, F32_TF32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
        F32_TF32 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
   }
-  if (lenW(R + "distogramFeatProject") != (size_t)64 * C) { fprintf(stderr, "the reembed distogram is not 64 bins\n"); exit(1); }
+  if (lenW(R + "distogramFeatProject") != (size_t)64 * C) { fprintf(stderr, "the reembed distogram is not 64 bins\n"); lfExit(1); }
   int* bins = scratch<int>("conf.bin", pairs);
   reembedBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, bins, n);
   WITH_PT(p16, reembedPairK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(pair, left, right, bins, pairMask, W(R + "distogramFeatProject"),
@@ -424,7 +424,7 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
   linear<float, float>(sIn, single, n, F, Cs, R + "sInputToS", false, 1.f);
   if (!hp) return;
   layerNorm2<B16, B16>(reinterpret_cast<const B16*>(trunkRows), reinterpret_cast<B16*>(base) + hf * C, hp, C, R + "zNormScale", R + "zNormOffset");
-  if (lenW(R + "relPosProject") != (size_t)139 * C) { fprintf(stderr, "relPosProject is not 139 x %d\n", C); exit(1); }
+  if (lenW(R + "relPosProject") != (size_t)139 * C) { fprintf(stderr, "relPosProject is not 139 x %d\n", C); lfExit(1); }
   relativeEncodingK<B16><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
     Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(R + "relPosProject"), base, n, C, 32, 2, hf * C, (hf + hp) * C);
@@ -441,7 +441,7 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
        (long long)n * C, 4, F32_TF32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
        F32_TF32 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
   }
-  if (lenW(R + "distogramFeatProject") != (size_t)64 * C) { fprintf(stderr, "the reembed distogram is not 64 bins\n"); exit(1); }
+  if (lenW(R + "distogramFeatProject") != (size_t)64 * C) { fprintf(stderr, "the reembed distogram is not 64 bins\n"); lfExit(1); }
   int* bins = scratch<int>("conf.bin", (size_t)n * n);
   reembedBinK<<<blocks((size_t)n * n), 256, 0, STREAM>>>(pseudoBeta, bins, n);
   reembedPairK<B16><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, left, right, bins, pairMask, W(R + "distogramFeatProject"),
@@ -468,10 +468,11 @@ struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPl
 // token and, a chain pair, the bins' weights at d0 of the pair's tokens - the chain's own on the diagonal, the two
 // chains' summed off it (confidence_head.py: num_interface_tokens). centres: the bins' centres
 struct ChainTm { int nc = 0; int* chainOf = nullptr; float* tables = nullptr; };
-inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, const float* centres, int bins, const std::string& tag) {
+inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, const float* centres, int bins, const std::string& tag,
+                             bool otherChains = false) {
   const ptm::Layout L = ptm::layout(chainOfToken, seq, n);   // (cpp/featurise/ptm.h: every port's definition)
   const std::vector<int>& of = L.of;
-  const std::vector<float> tab = ptm::tables(L, centres, bins);
+  const std::vector<float> tab = ptm::tables(L, centres, bins, otherChains);
   ChainTm c; c.nc = L.nc();
   c.chainOf = scratch<int>(tag + ".chainOf", n);
   c.tables = scratch<float>(tag + ".chainTables", tab.size());
@@ -525,6 +526,9 @@ inline void foldDualOutputs() {
       if (!hasW(G + ".outputProjectionTransposed")) continue;
       addInPlaceK<<<blocks(lenW(G + ".outputProjection")), 256, 0, STREAM>>>(const_cast<float*>(W(G + ".outputProjection")),
         W(G + ".outputProjectionTransposed"), lenW(G + ".outputProjection"));
+      // (and its f16 mirror, which the fast head reads: warmSegmentHalf made it at start-up, before this sum)
+      if (CONF_HALF) toHalfK<<<blocks(lenW(G + ".outputProjection")), 256, 0, STREAM>>>(W(G + ".outputProjection"),
+        const_cast<half*>(Wh(G + ".outputProjection")), lenW(G + ".outputProjection"));
       any = true;
     }
   if (any) CK(cudaStreamSynchronize(STREAM));
@@ -558,7 +562,7 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
 template <class HN>
 inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm) {
   const std::string P = "confidence";
-  const int dense = (int)M.meta("batch.dense");
+  const int dense = std::min((int)M.meta("batch.dense"), 24);     // (the head's slots; a wider token: finishConfidencePlddt)
   const int PB = 50;
   float pc[50];
   for (int b = 0; b < PB; ++b) pc[b] = 0.5f / PB + (float)b / PB;
@@ -580,6 +584,11 @@ inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int 
   CK(cudaMemcpyAsync(out.plddt.data(), plddt, (size_t)n * dense * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
 }
 inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
+  if (dense > 24) {           // (boltz2's large modified residues; its pLDDT is the token's, the same in every slot)
+    std::vector<float> wide((size_t)n * dense);
+    for (size_t a = 0; a < wide.size(); ++a) wide[a] = out.plddt[a / dense * 24];
+    out.plddt.swap(wide);
+  }
   // (rf3, intellifold2, openbind0: each atom's by its rank among the token's real atoms - plddtByRank in
   // cpu/af3/confidence/confidence.js; a softmax a slot, so the expectation gathers as the logits would)
   if (M.flag("trunk.dialect.perAtomHeadsByRank")) {
@@ -603,7 +612,9 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
 }
 inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSingle, const float* targetFeat,
                                     const float* pseudoBeta, const float* seqMask, const float* pairMask, int n,
-                                    bool consumeTrunkPair = false) {
+                                    bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {}) {
+  // trunkPairRead: called once the trunk's pair has been read for the last time here (copied, or re-embedded), so a
+  // caller short of room can move it off the card for the rest of the head (af3.cu parks it in host memory)
   const std::string P = "confidence";
   int C = (int)M.meta(P + ".pairChannels"), Cs = (int)M.meta(P + ".singleChannels"), F = (int)M.meta(P + ".targetFeatWidth");
   int dense = (int)M.meta("batch.dense");
@@ -621,8 +632,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   float* single = scratch<float>("conf.single", (size_t)n * Cs);
   if (reembed) {
     boltz2Reembed(pair, single, trunkPair, trunkSingle, targetFeat, pseudoBeta, pairMask, n, C, Cs, F, p16);
+    if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
   if (!inPlace) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
+  if (!inPlace && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
   if (M.flag("trunk.dialect.confidenceGlobalNorm")) {
     // rf3 normalises every detached trunk input over the whole tensor first (target_feat over the
@@ -648,7 +661,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   // (rf3: its two dropped s_inputs columns at their normalised value -mean/std, through their own rows - the same on every
   // token; gn.stat still holds target_feat's statistics)
   if (M.flag("trunk.dialect.confidenceGlobalNorm") && hasW(P + ".leftTargetFeatProjectAbsent")) {
-    if (lenW(P + ".leftTargetFeatProjectAbsent") != (size_t)2 * C) { fprintf(stderr, "rf3's absent target_feat rows are not 2 x %d\n", C); exit(1); }
+    if (lenW(P + ".leftTargetFeatProjectAbsent") != (size_t)2 * C) { fprintf(stderr, "rf3's absent target_feat rows are not 2 x %d\n", C); lfExit(1); }
     absentColumnsK<<<blocks((size_t)n * C), 256, 0, STREAM>>>(left, right, W(P + ".leftTargetFeatProjectAbsent"),
       W(P + ".rightTargetFeatProjectAbsent"), scratch<double>("gn.stat", 2), n, C);
   }
@@ -661,7 +674,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
   else confidencePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
     W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
-  if (bins != (chai ? 16 : caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); exit(1); }
+  if (bins != (chai ? 16 : caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
   if (hasW(P + ".inputSingleNormScale")) {
     // the trunk single clamped to +-512 and LayerNormed before any use (protenix2)
     clampK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, 512.f, (size_t)n * Cs);
@@ -677,7 +690,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   struct Pair16Scope { bool was; explicit Pair16Scope(bool on) : was(PAIR16) { PAIR16 = on; } ~Pair16Scope() { PAIR16 = was; } };
   {
   Pair16Scope scope(p16);
-  if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); exit(1); }
+  if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
   for (int k = 0; k < nb; ++k)
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
@@ -706,7 +719,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   ChainTm ct;
   {
     std::vector<float> seqBuf;
-    ct = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf");
+    ct = chainTmTables(M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"),
+                       hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf");
   }
   // on a card short of room the heads' LayerNorm (and the symmetrised pair it reads) run in row chunks
   bool chunked = shortPair(pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
@@ -734,7 +748,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     linear<float, float>(x, interLogits, pairs, C, NB, P + "." + inter);
     interChainLogitsK<<<blocks(pairs * NB), 256, 0, STREAM>>>(logits, interLogits, asymDev, n, NB);
   };
-  if (hasW(P + ".interHalfDistanceLogits") && !preSym) { fprintf(stderr, "split PDE heads need the pre-symmetrised PDE\n"); exit(1); }
+  if (hasW(P + ".interHalfDistanceLogits") && !preSym) { fprintf(stderr, "split PDE heads need the pre-symmetrised PDE\n"); lfExit(1); }
   // a head's logits, LN(x) W (with boltz2's inter-chain half), a chunk of rows at a time when chunked
   float* sym = preSym && chunked ? scratch<float>("conf.sym", rowsPer * C) : nullptr;
   // chunked: a chunk's logits (with boltz2's inter-chain half) and their expectation, pair by pair
@@ -746,6 +760,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   };
   float* tmTerm = scratch<float>("conf.tmTerm", pairs);
   float* tmChain = scratch<float>("conf.tmChain", pairs);
+  // chai-1's ipTM takes d0 from the tokens outside the anchor's chain (chai_lab/ranking/ptm.py): a term of its own
+  ChainTm co; float* tmOthers = nullptr;
+  if (M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) {
+    std::vector<float> seqBuf;
+    co = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf.others", true);
+    tmOthers = scratch<float>("conf.tmOthers", pairs);
+  }
   if (chunked) {
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
@@ -782,6 +803,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       chunkLogits(headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn"), r0, cnt, "paeLogits", "paeInterLogits");
       expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f, tmTerm + r0, dPerBin);
       tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmChain + r0, cnt, r0, n, NB, ct.chainOf, ct.nc, ct.tables);
+      if (tmOthers) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmOthers + r0, cnt, r0, n, NB, co.chainOf, co.nc, co.tables);
     }
   } else {
     const float* src = pair;
@@ -796,6 +818,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
     expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
     tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
+    if (tmOthers) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmOthers, pairs, 0, n, NB, co.chainOf, co.nc, co.tables);
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
@@ -810,6 +833,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   CK(cudaStreamSynchronize(STREAM));
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), seqMask, n);
+  if (tmOthers) { ConfidenceOut own; confidenceTm(own, download(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
   return out;
 }
 
@@ -833,7 +857,7 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   int C = (int)M.meta(P + ".pairChannels"), Cs = (int)M.meta(P + ".singleChannels"), F = (int)M.meta(P + ".targetFeatWidth");
   const bool caDgram = M.flag("trunk.dialect.confidenceCaDgram"), chai = M.flag("trunk.dialect.chaiConfidence");
   if (!confidenceShardable()) {
-    fprintf(stderr, "a sharded confidence head: the AF3 lineage's head and boltz2's in f16 only (not rf3 or chai-1 yet)\n"); exit(1);
+    fprintf(stderr, "a sharded confidence head: the AF3 lineage's head and boltz2's in f16 only (not rf3 or chai-1 yet)\n"); lfExit(1);
   }
   const bool reembed = M.flag("trunk.dialect.reembedConfidencePair");
   const size_t pairs = (size_t)n * n, hp = (size_t)rowsHere * n, hf = (size_t)lo * n;
@@ -858,7 +882,7 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
        F32_TF32 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
   }
   int bins = (int)(lenW(P + ".distogramFeatProject") / C);
-  if (bins != (caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); exit(1); }
+  if (bins != (caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
   int* binOf = scratch<int>("conf.bin", pairs); float* sqOf = scratch<float>("conf.sq", pairs);
   confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, false);
   if (hp) confidencePairInitK<__nv_bfloat16><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, left, right, binOf, sqOf, pairMask,

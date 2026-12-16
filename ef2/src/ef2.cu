@@ -2,11 +2,15 @@
 // trunk (AF3's pair track, minus its grid attention and single track), the distogram and the
 // diffusion sampler - each stage held to biohub's own forward on the same input (oracle.py).
 //
-//   ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]
-//   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> ...   (the page's bundles, read as they are)
+//   ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]   (af3-any-model's esmfold2/<name> and
+//                                                                              lm/esmc*.bin.zst, read as published)
+//   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
 #include "../../cpp/featurise/standalone_api.h"
+#include "inference.cuh"
+#include "../../plm/export.cuh"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
+#include "small_walk.cuh"
 #include "atoms.cuh"
 #include "trunk.cuh"
 #include "msa.cuh"
@@ -22,12 +26,18 @@ __global__ void gatherStateK(const float* x, const int* tokenToRow, float* out, 
   out[((size_t)token * states + k) * C + c] = r < 0 ? 0.f : x[(size_t)r * C + c];
 }
 
+// One draw per ESM-C row, identical on every rank. Keep BOS, PAD and EOS (0, 1, 2) and the input ids intact.
+__global__ void maskLmK(const int* ids, int* masked, int rows, float p, uint64_t seed) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < rows) masked[i] = ids[i] > 2 && uniform01(seed, 0x4c4d, i) < p ? 32 : ids[i];
+}
+
 // a synthetic input of T tokens and A atoms (what export_input.mjs writes, its values arbitrary but
 // valid: one chain of alanines, A / T atoms a token), in /dev/shm, for --warm
 static std::string writeWarmInput(int T, int A) {
   std::string dir = "/dev/shm/ef2-warm-" + std::to_string(getpid());
   mkdir(dir.c_str(), 0755);
-  FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
+  FILE* bin = openOut(dir + "/model.bin", "wb");
   std::string idx; size_t offset = 0;
   auto put = [&](char kind, const std::string& name, const std::vector<float>& f, const std::vector<int>& i) {
     size_t n = kind == 'i' ? i.size() : f.size();
@@ -61,14 +71,15 @@ static std::string writeWarmInput(int T, int A) {
   idx += "m meta/tokens " + std::to_string(T) + "\nm meta/atoms " + std::to_string(A) + "\nm meta/lm_rows " +
          std::to_string(T + 2) + "\nm meta/classes " + std::to_string(K) + "\nm meta/msa_depth 1\n";
   fclose(bin);
-  FILE* f = fopen((dir + "/model.idx").c_str(), "w"); fputs(idx.c_str(), f); fclose(f);
+  FILE* f = openOut(dir + "/model.idx", "w"); fputs(idx.c_str(), f); fclose(f);
   return dir;
 }
 
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
+static LF_TLS bool saveEmbeddings = false, embeddingsOnly = false;
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
-              int passes = 0; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int passes = 0; InferenceOptions options; bool savePlm = false; bool seedGiven = false; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -91,18 +102,41 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
   for (int b = 0; b < bins; ++b) { float w = expf(l[b] - mx); total += w; if (b < contactBins[ij]) near += w; }
   out[ij] = near / fmaxf(total, 1e-30f);
 }
+// --defaults: the run settings biohub's own ESMFold2Processor.fold (esm 3.5.0) folds with, whichever checkpoint it loads:
+// num_loops 20 - 21 trunk passes, where the bundle's meta/loops gives 4 - and 200 sampler steps, which is already the
+// default here (sampler.cuh). Its MSA depth 1024 and 10% column mask (msa.cuh, each pass its own row draw) and its
+// lm_dropout 0.3 (trunk.cuh, EF2_FOLD_LM_DROPOUT) are this port's defaults
+constexpr int RUN_DEFAULT_PASSES = 21;
 static int foldInput(const Opts& o, bool warm) {
-  const std::string& oracle = o.oracle; const std::string& out = o.out; uint64_t seed = o.seed;
-  // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled so - the
-  // command's or the job's --steps still wins
+  const std::string& oracle = o.oracle; const std::string& out = o.out;   // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
+  uint64_t seed = o.seedGiven || !M.has("job.seed") ? o.seed : (uint64_t)M.meta("job.seed");
+  // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled with its
+  // levels and churn - but not its meta/samplerSteps, the checkpoint's inference_num_steps (14), which is only
+  // model.forward's default: biohub's fold() runs 200 (sampler.cuh), and so does this port unless --steps says
   SamplerSettings sampler = o.sampler;
   if (M.has("meta/samplerSteps")) {
-    if (!o.stepsGiven && !warm) sampler.steps = (int)M.meta("meta/samplerSteps");
     sampler.gamma0 = M.meta("meta/samplerGamma0"); sampler.gammaMin = M.meta("meta/samplerGammaMin");
     sampler.noiseScale = M.meta("meta/samplerNoiseScale"); sampler.stepScale = M.meta("meta/samplerStepScale");
     sampler.p = M.meta("meta/samplerRho"); sampler.sMin = M.meta("meta/samplerSigmaMin");
     sampler.sMax = M.meta("meta/samplerSigmaMax"); sampler.maxSigma = M.meta("meta/samplerMaxSigma");
   }
+  InferenceOptions opts = o.options;
+  if (!warm && opts.overrides()) {
+    if (!oracle.empty()) {
+      fprintf(stderr, "--oracle fixes the language model and MSA draws: no inference overrides\n");
+      return 1;
+    }
+    if ((opts.msaDepth || opts.msaMask >= 0) && !hasMsaEncoder()) {
+      fprintf(stderr, "--msa-max-depth and --msa-column-mask-rate require a model with an MSA encoder\n");
+      return 1;
+    }
+    if (opts.lmDropout >= 0 && !parcaeRecycle()) {
+      fprintf(stderr, "--lm-dropout requires a released model with the language-model recycle\n");
+      return 1;
+    }
+  }
+  if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
+  if (hasMsaEncoder() && !opts.msaDepth) opts.msaDepth = (int)M.meta("meta/msaMaxDepth");
   bool profile = o.profile && !warm;
   auto say = [&](const char* fmt, auto... v) { if (!warm && mg::RANK == 0) printf(fmt, v...); };
   // --mem: device memory in use at each phase boundary (common.cuh's report, with the largest holders)
@@ -110,18 +144,16 @@ static int foldInput(const Opts& o, bool warm) {
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   int T = (int)M.meta("meta/tokens");
   buildBonds(T);
-  const bool residentTower = M.has("c/blocks/0/fc2/weightsT");      // (ESM-C 6B exported: [out, in], resident int8)
   // (af3-any-model's ESM-C blob carries no header: its shapes say the tower - 80 blocks of 2560, heads of 64)
-  const bool blobTower = M.has("c/esmc/embed/weights");
+  // (through towerKey: a float32 export names the same tower c/blocks/<k>/...)
   int blobLayers = 0;
-  while (blobTower && M.has("c/esmc/blocks/qkv/" + std::to_string(blobLayers) + "/weights")) ++blobLayers;
+  while (M.has(towerKey("blocks/" + std::to_string(blobLayers) + "/qkv/weights"))) ++blobLayers;
   // the residual scale is the architecture's, sqrt(layers / 36) (esm's EsmcTransformerStack; biohub's 300M runs
   // 0.912871): derived, not read - tools/export_esmc_model.py wrote 1.0 for every tower and the published 300M bundle
   // carries it (its language-model pair 8.1e-3 from biohub's with 1.0, 2.2e-3 derived, on Metal: metal/README.md)
-  const int layers = blobTower ? blobLayers : (int)M.meta("meta/layers");
-  const int width = blobTower ? (int)dimOf("c/esmc/embed/weights", 1) : (int)M.meta("meta/width");
-  Esmc e{(int)M.meta("meta/lm_rows"), width, blobTower ? width / 64 : (int)M.meta("meta/heads"),
-         residentTower ? (int)dimOf("c/blocks/0/fc2/weightsT", 1) : (int)dimOf(towerKey("blocks/0/fc2/weights"), 0),
+  const int layers = blobLayers;
+  const int width = (int)dimOf(towerKey("embed/weights"), 1);
+  Esmc e{(int)M.meta("meta/lm_rows"), width, width / 64, (int)dimOf(towerKey("blocks/0/fc2/weights"), 0),
          layers, (int)M.meta("meta/pairChannels"), (float)sqrt(layers / 36.0)};
   say("ESMFold2: %d tokens, %d atoms, %d tower rows\n", T, (int)M.meta("meta/atoms"), e.rows);
   bool check = !oracle.empty() && !warm;
@@ -130,28 +162,109 @@ static int foldInput(const Opts& o, bool warm) {
   // on a card short of room z_init is streamed (ZINIT_STREAM): the language model's pair is never made whole
   const bool parcae = parcaeRecycle();           // (the released models keep the language model's pair: their loop reads it)
   if (mg::WORLD > 1 && warm) return 0;          // (no warm-up fold: the ranks meet at every collective of the real one)
+  // The idle tower's bytes are room the fold may have. Held as codes (6.35 GB of ESM-C 6B) it is read by nothing once the
+  // language model has run, so where the fast bf16 trunk's footprint (6x the f32 pair: ef2Pair16) misses the room by less
+  // than that, the fold counts them and the tower leaves the card after the language model (read back at the next fold's
+  // start, as a tower parked for want of room is). Hopper alone: the footprint was measured there
+  bool towerLent = false;
+  size_t towerBytes = 0;
+  for (auto& sg : M.segs) towerBytes += sg.residentBytes;
+  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && hopperKernels()) {
+    // (a tower the last fold parked comes back before the language model: the room as it will be with it on the card,
+    //  so a served job judges its paths as the same fold run alone does)
+    size_t own = shortPairRoomHere();
+    if (M.residentParked()) { own = own > towerBytes ? own - towerBytes : 0; SHORT_PAIR_OWN = std::max<size_t>(own, 1); }
+    const double want = 6.0 * T * T * e.pair * 4;
+    if (want > (double)own && want <= (double)(own + towerBytes)) {
+      SHORT_PAIR_OWN = own + towerBytes; towerLent = true;
+      say("the tower's %.2f GB counted as room: it leaves the card after the language model\n", towerBytes / 1e9);
+    }
+  }
+  // ONE card short of room for a released model's pairs whole (z, z_init and the injection f32: 93 GB at 5,500 tokens)
+  // folds as a single rank of the several-GPU form - the pair bf16, z_init streamed, the injection a share beside z or
+  // z parked on the host - where it ran the trunk's blocked forms on three f32 pairs and stopped at ~5,000 on 96 GB
+#ifdef LF_EF2_SPLIT_ALWAYS      // (a test build: every fold of a released model through the one-rank form, to hold it to the ordinary fold)
+  const bool splitOne = mg::WORLD == 1 && parcae && !check && !warm;
+#else
+  // (where the fast bf16 trunk does not fit - ef2Pair16, Hopper's 6x rule - and the fold is short of room. On a GH200's
+  //  96 GB H100, ESMFold2.1-Fast: 5,000 tokens 139 -> 64 s, and 9,000 fold where 5,500 ran out; the 1TIM dimer through it
+  //  in a test build 1.361 / 1.445 A against 1.361 / 1.446)
+  const bool splitOne = mg::WORLD == 1 && FAST && parcae && !check && !warm && shortPair((size_t)T * T, e.pair) && !ef2Pair16(T, e.pair);
+#endif
+  const bool split = mg::WORLD > 1 || splitOne;
+  EF2_SPLIT = split;
+  if (splitOne) say("one card short of room for the whole pairs: the row-split form on its one rank\n");
   if (mg::WORLD > 1) {
     // several GPUs: the trunk sharded by rows (mgtrunk.cuh) - with the streamed z_init, and one room for every rank's
     // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph: sampler.cuh)
-    if (hasMsaEncoder() || check) {
-      fprintf(stderr, "several GPUs fold ESMFold2's single-sequence models and ESMFold2-Fast (not the alignment encoder's ESMFold2, not an oracle check) yet\n");
+    if (check || (hasMsaEncoder() && !parcae)) {
+      fprintf(stderr, "several GPUs fold ESMFold2's released and single-sequence models (not an oracle check) yet\n");
+      return 1;
+    }
+    if (mg::WORLD > (T + 15) / 16) {      // (a rank with no rows would take the one-GPU denoiser: EF2_QROWS 0)
+      fprintf(stderr, "%d tokens fold on at most %d GPUs (a GPU takes rows 16 at a time)\n", T, (T + 15) / 16);
       return 1;
     }
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
     SHORT_PAIR_SHARE = mg::WORLD;
   }
+  // 🔴 on one GPU, whether the fold fits, asked before the trunk allocates anything: its floor is the bf16 pair beside
+  // its triangle's whole bf16 b, 4 bytes a channel a residue pair (2026-11-14: 6,000 residues folded on a 40 GB A100
+  // at 39.2 GB, 7,000 did not). Without the question a fold past it ran out partway - 6,144 residues "slot.1
+  // (atom.mod trib.bbf) wants 19.33 GB" with 19.48 free (2026-12-01) - where cf-af3 refuses at once with the longest
+  // the card takes
+  if (!split && !check && !warm) {
+    size_t f, tt; deviceMemInfo(&f, &tt);
+    for (auto& [name, slot] : SCRATCH) f += slot.second;
+    if (!M.residentParked()) f += towerBytes;    // (the tower leaves the card where the fold is short of room)
+    const double perPair = 4.0 * e.pair;
+    const size_t keep = spareKept(tt, 20);
+    const double need = perPair * T * T + keep;
+    if (need > (double)f) {
+      const int most = f > keep ? (int)std::sqrt((double)(f - keep) / perPair) : 0;
+      fprintf(stderr, "%d tokens do not fit this card: the fold needs ~%.1f GB of it and %.1f GB is free - it folds up to "
+              "~%d tokens\n", T, need / 1e9, f / 1e9, most);
+      return 1;
+    }
+  }
   // (several GPUs: streamed for every model - the released models' recycle makes the language model's pair a block of
   // rows at a time there too)
-  const bool streamZ = !check && (mg::WORLD > 1 || (!parcae && shortPair((size_t)T * T, e.pair)));
+  // (the fold's room measured here, before its own pair buffers: a served job of a released model first asked after allocating z and
+  //  z_init - 37.6 GB at 3,500 tokens - and so judged its paths by 50 GB of room where the same fold run alone had 88)
+  const bool shortHere = shortPair((size_t)T * T, e.pair);
+  const bool streamZ = !check && (split || (!parcae && shortHere));
   float* lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
   auto t0 = std::chrono::steady_clock::now();
-  if (residentTower && M.residentParked()) {      // (the last fold parked the tower: back from its shards)
+  const bool towerCodes = towerResident("blocks/0/fc2/weights");   // (the tower held as int8 codes, as the blob stores it)
+  if (towerCodes && M.residentParked()) {      // (the last fold parked the tower: back from its shards)
     M.unparkResident();
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     t0 = std::chrono::steady_clock::now();
   }
-  languageModel(e, Idev("lm/ids"), Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
+  if (o.savePlm && !warm && !e.rows) { fprintf(stderr, "no protein chain to export\n"); return 1; }
+  const int* ids = Idev("lm/ids");
+  if (!warm && opts.lmMask > 0 && !e.rows) {
+    fprintf(stderr, "--lm-mask-rate masks the language model's rows, and this input has none (no protein chain)\n");
+    return 1;
+  }
+  if (!warm && opts.lmMask > 0 && e.rows) {
+    int* masked = scratch<int>("shim.masked", e.rows);
+    maskLmK<<<blocks(e.rows), 256, 0, STREAM>>>(ids, masked, e.rows, opts.lmMask, seed);
+    ids = masked;
+  }
+  languageModel(e, ids, Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
                 [&](int k, const float* x) {
+                  if (o.savePlm && !warm && k == e.layers) {
+                    std::vector<int> lengths;
+                    const int* chain = M.i("lm/sequence_id");
+                    for (int start = 0, end; start < e.rows; start = end) {
+                      end = start + 1;
+                      while (end < e.rows && chain[end] == chain[start]) ++end;
+                      if (end - start < 3) { fprintf(stderr, "invalid protein chain\n"); lfExit(1); }
+                      lengths.push_back(end - start - 2);
+                    }
+                    savePlmRows(out, x, e.model, lengths, true);
+                  }
                   if (check) gatherStateK<<<blocks((size_t)T * e.model), 256, 0, STREAM>>>(x, Idev("lm/token_to_row"),
                                                                                          hidden, T, states, k, e.model);
                 });
@@ -162,22 +275,8 @@ static int foldInput(const Opts& o, bool warm) {
   // with it held: 6.4 GB of codes beside four 2.3 GB pairs)
   // (never in the warm-up: it runs while the tower is still being copied up, and freeing the copy under the upload
   // killed the process - "cannot put a model.bin on the device" - whenever room was short and the upload slow)
-  // several GPUs fold once, and the sharded trunk's triangle wants the room: the tower's matrices leave the device -
-  // its f16 mirror, and its f32 copies where --fast did not drop them (1.15 GB a GPU at 16,549 tokens)
-  if (mg::WORLD > 1 && !residentTower && !check && M.has("c/blocks/0/qkv/weights")) {
-    size_t f0, f1, t; deviceMemInfo(&f0, &t);
-    const int seg = M.at("c/blocks/0/qkv/weights").seg;
-    CK(cudaDeviceSynchronize());
-    auto& mirrors = M.segs[seg].halfMirrors;
-    for (auto& [g, h] : mirrors) CK(cudaFree(h));
-    mirrors.clear();
-    for (auto w = WH_AT.begin(); w != WH_AT.end();)
-      if (!w->first.rfind("c/", 0)) { WH.erase(w->first); WH_MIRROR.erase(w->first); w = WH_AT.erase(w); } else ++w;
-    if (M.segs[seg].device) compactWeights(seg, [](const std::string& k) { return !k.rfind("c/blocks/", 0) && towerHalf(k); });
-    deviceMemInfo(&f1, &t);
-    say("tower's matrices off the device: %.2f GB\n", (f1 - f0) / 1e9);
-  }
-  if (residentTower && !warm && !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" })) {
+  // (several GPUs fold once and always give it back: 23,000 tokens on 8 x 80 GB ran out 0.13 GB short with it held)
+  if (towerCodes && !warm && (split || towerLent || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)
     say("tower parked off the device: %.2f GB\n", M.parkResident() / 1e9);
@@ -220,10 +319,18 @@ static int foldInput(const Opts& o, bool warm) {
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();
-      msaEncode(zi, sInputs, T, C, Si, seed);
+      const int depth = opts.msaDepth;
+      msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);     // (an oracle check: every row, no column mask - oracle_full.py's)
+      // biohub's encoder runs every pass on a fresh row draw: past msaMaxDepth rows each pass rebuilds z_init and
+      // encodes its own (msa.cuh, msaEncode's pass); within it every draw is the whole alignment and pass 0's serves all
+      if (!check && (int)M.meta("meta/msa_depth") > depth)
+        EF2_PASS_MSA = [=](float* z0, int pass) {
+          zInit(T, C, sInputs, Si, nullptr, z0, false);
+          msaEncode(z0, sInputs, T, C, Si, seed, false, pass, depth, opts.msaMask);
+        };
       CK(cudaStreamSynchronize(STREAM));
       say("msa encoder %.1f ms (%d rows)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count(),
-          std::min((int)M.meta("meta/msa_depth"), (int)M.meta("meta/msaMaxDepth")));
+          std::min((int)M.meta("meta/msa_depth"), depth));
     }
     if (!parcae) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   }
@@ -231,7 +338,7 @@ static int foldInput(const Opts& o, bool warm) {
   // 128 MB, ~350 tokens). Below that the scratch is kept - re-allocating it cost every phase cudaMallocs
   // (the trunk's pair bf16 where z_init streams and every block takes the fused bf16 forms: trunk.cuh's EF2_Z16)
   EF2_Z16 = streamZ && FAST && C == 256 &&
-            T >= FUSED256_MIN_TOKENS && fused256Fits();
+            T >= fused256MinTokens() && fused256Fits();
   // 🔴 AND ON A CARD WITH NO bf16 TENSOR INSTRUCTIONS TOO (a T4, sm_75; 2026-11-14). The pair's STORAGE type and the
   // triangle's OPERAND type are two things: the fused kernels read and write a bf16 pair whatever they multiply, so a
   // T4 holds z in 16 bits with f16 operands into an f32 product a block at a time (trunk.cuh, triangleBlockedFusedAs;
@@ -239,23 +346,26 @@ static int foldInput(const Opts& o, bool warm) {
   // instruction, and the f32 pair was the largest thing a T4 held: 2,400 residues folded and 2,800 ran out, where
   // 3,000 fold now (Colab T4, measured) - and the big-input trunk is 1.5x faster for taking the fused blocks
   // (1,000 residues 51.4 -> 33.0 s). 5CAJ 0.015 A from the f32 pair's fold, 2.055 against 2.053 A from its crystal.
-  if (mg::WORLD > 1) EF2_Z16 = true;            // (the sharded trunk's pair is bf16, and rank 0's whole one after it)
-  z = mg::WORLD > 1 ? nullptr : EF2_Z16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)T * T * C)) : dalloc((size_t)T * T * C);
+  if (split) EF2_Z16 = true;            // (the sharded trunk's pair is bf16, and rank 0's whole one after it)
+  z = split ? nullptr : EF2_Z16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)T * T * C)) : dalloc((size_t)T * T * C);
   bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   if (tight) releaseScratch();
   t0 = std::chrono::steady_clock::now();
   // --profile times the trunk's kernels
   if (profile) { prof::init(); prof::start(); }
   const int passes = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
-  if (mg::WORLD > 1) {
+  if (split) {
     const int world = mg::WORLD;
     // (the language model's freed scratch handed back to the device first: its attention scores, 20 GB at 16,549 tokens,
     // sat idle in the scratch pool where the trunk's shared buffers could not have them)
     releaseScratch(); trimPool();
     mem("before the sharded trunk"); mg::segmentReport("before the sharded trunk");
-    z = shardedTrunkEf2(T, C, passes, seed);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
-    say("trunk across %d GPUs\n", world);
-  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost);
+    EF2_MG_SINPUTS = sInputs; EF2_MG_SI = Si;      // (the full model's alignment encoder: mgtrunk.cuh)
+    z = shardedTrunkEf2(T, C, passes, seed, opts);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
+    if (world > 1) say("trunk across %d GPUs\n", world);
+  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
+                      opts.lmDropout);   // (an oracle check: zero start, no dropout)
+  EF2_PASS_MSA = nullptr;
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   CK(cudaStreamSynchronize(STREAM));
@@ -264,51 +374,108 @@ static int foldInput(const Opts& o, bool warm) {
   if (zi) { CK(cudaFree(zi)); zi = nullptr; }
   for (float* p : { ziRows, ziCols, sTok }) if (p) CK(cudaFree(p));
   if (tight) releaseScratch();
+  if (saveEmbeddings && !warm) {
+    // The EF2 trunk updates only z. Export s_inputs under its own name.
+    size_t n = (size_t)T * T * C;
+    std::string stem = out.size() > 4 && (out.substr(out.size()-4) == ".pdb" || out.substr(out.size()-4) == ".cif")
+      ? out.substr(0, out.size()-4) : out;
+    writeNpy(stem + "_single_inputs.npy", download(sInputs, (size_t)T * Si), {(size_t)T, (size_t)Si});
+    std::vector<float> pair(n);
+    if (EF2_Z16) {
+      std::vector<__nv_bfloat16> packed(n);
+      CK(cudaMemcpy(packed.data(), z, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+      for (size_t i = 0; i < n; ++i) pair[i] = __bfloat162float(packed[i]);
+    } else CK(cudaMemcpy(pair.data(), z, n * sizeof(float), cudaMemcpyDeviceToHost));
+    writeNpy(stem + "_pair_embeddings.npy", pair, {(size_t)T, (size_t)T, (size_t)C});
+    if (embeddingsOnly) { CK(cudaFree(z)); CK(cudaFree(sInputs)); return 0; }
+  }
   // the page's contact map off the trunk's distogram (webgpu/esmfold2/distogram.js: the softmax mass
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
-  if (!warm && M.has("contact_bins")) {
-    int bins = (int)M.meta("meta/distogramBins");
-    if ((int)M.meta("meta/contactBinsFor") != bins) {
+  const bool haveBins = M.has("contact_bins");
+  if (!warm && (haveBins || opts.distogram || opts.distogramProbs)) {
+    const int bins = (int)dimOf("f/distogram/weights", 1);
+    if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
               (int)M.meta("meta/contactBinsFor"), bins);
       return 1;
     }
     size_t P = (size_t)T * T;
+    // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
+    // --distogram-logits: the logits as <stem>_distogram_logits.npy; --save-distogram: their softmax over the bins as
+    // <stem>_distogram.npy (cf-af3's and cf-af2's file) - either or both, streamed a block of whole pairs at a time
+    std::string path, probsPath;
+    FILE* logits = nullptr; FILE* probFile = nullptr;
+    std::vector<float> block;
+    std::function<void(const float*, size_t)> save;
+    if (opts.distogram || opts.distogramProbs) {
+      if (opts.distogram) path = confidenceStem(out) + "_distogram_logits.npy";
+      if (opts.distogramProbs) probsPath = confidenceStem(out) + "_distogram.npy";
+      if (mg::RANK == 0 && opts.distogram) logits = openNpy(path, {(size_t)T, (size_t)T, (size_t)bins});
+      if (mg::RANK == 0 && opts.distogramProbs) probFile = openNpy(probsPath, {(size_t)T, (size_t)T, (size_t)bins});
+      save = [&](const float* dg, size_t n) {
+        CK(cudaStreamSynchronize(STREAM));
+        const size_t chunk = (((size_t)2 << 20) / bins) * bins;   // at most 8 MiB on the host, and whole pairs
+        for (size_t i = 0; i < n * bins; i += chunk) {
+          block.resize(std::min(chunk, n * bins - i));
+          CK(cudaMemcpy(block.data(), dg + i, block.size() * sizeof(float), cudaMemcpyDefault));
+          if (logits && fwrite(block.data(), sizeof(float), block.size(), logits) != block.size()) {
+            fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1);
+          }
+          if (probFile) {
+            for (size_t q = 0; q < block.size(); q += bins) {   // (as af3.cu's --save-distogram: max-shifted, double sum)
+              float* r = block.data() + q; float mx = r[0];
+              for (int b = 1; b < bins; ++b) mx = std::max(mx, r[b]);
+              double sum = 0; for (int b = 0; b < bins; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
+              for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
+            }
+            if (fwrite(block.data(), sizeof(float), block.size(), probFile) != block.size()) {
+              fprintf(stderr, "cannot write %s\n", probsPath.c_str()); lfExit(1);
+            }
+          }
+        }
+      };
+    }
     if (EF2_ZS) {                                 // (several GPUs: each rank's rows, all-gathered - mgtrunk.cuh)
       contacts = shardedContactsEf2(T, C, bins, [&](const float* dg, size_t p0, size_t n, float* out) {
-        contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
-      });
+        if (haveBins) contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
+      }, save);
+      if (!haveBins) contacts.clear();   // (only the distogram asked for: an input with no contact bins has no map)
     } else {
-    float* probs = scratch<float>("dg.contacts", P);
+    float* probs = haveBins ? scratch<float>("dg.contacts", P) : nullptr;
+    auto takeLogits = [&](const float* dg, size_t p0, size_t n) {
+      if (probs) contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, probs + p0, n, bins);
+      if (save) save(dg, n);
+    };
     if (tight || EF2_Z16) {
       // on a card short of room a block of pair positions at a time: z + z^T, the projection, the contact mass -
       // never the symmetrised pair (5.9 GB at 2400 tokens) or the logits (2.95 GB) whole; the same arithmetic
-      int Bn = (int)dimOf("f/distogram/weights", 1);
-      size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / std::max(C, Bn)));
+      size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / std::max(C, bins)));
       float* zs = scratch<float>("dg.symRows", per * C); float* dg = scratch<float>("dg.logitRows", per * bins);
       for (size_t p0 = 0; p0 < P; p0 += per) {
         size_t n = std::min(per, P - p0);
         symmetriseRowsK<<<blocks(n * C), 256, 0, STREAM>>>(z, zs, p0, n, T, C, EF2_Z16);
-        gemm(zs, F("distogram/weights"), dg, n, C, Bn);
-        addBias(dg, distogramBias(), n, Bn);
-        contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, probs + p0, n, bins);
+        gemm(zs, F("distogram/weights"), dg, n, C, bins);
+        addBias(dg, distogramBias(), n, bins);
+        takeLogits(dg, p0, n);
       }
     } else {
       float* dg = scratch<float>("dg.logits", P * bins);
       distogram(z, T, C, dg);
-      contactsK<<<blocks(P), 256, 0, STREAM>>>(dg, Idev("contact_bins"), probs, P, bins);
+      takeLogits(dg, 0, P);
     }
-    if (!FRAMES_DIR.empty()) {
+    if (probs && !FRAMES_DIR.empty()) {
       TAP().reserve(1, P);
       unsigned char* bytes = scratch<unsigned char>("dg.contacts8", P);
       quantiseK<<<blocks(P), 256, 0, STREAM>>>(probs, bytes, P, 1.f / 255);
       std::string path = FRAMES_DIR + "/contacts-00-of-01.u8";
       TAP().offer({{bytes, P}}, [path, P](const char* host, const std::vector<size_t>&) { writeWhole(path, host, P); });
     }
-    contacts = download(probs, P);
+    if (probs) contacts = download(probs, P);
     }
+    if (logits) closeNpy(logits, path);
+    if (probFile) closeNpy(probFile, probsPath);
     if (tight) releaseScratch();
   }
   if (check) {                                   // (nothing else reads the distogram)
@@ -379,7 +546,7 @@ static int foldInput(const Opts& o, bool warm) {
   freeDenoiser(dn); if (tight) releaseScratch();
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through
   // the sharded confidence head, which was 0.6 GB short at 16,549 tokens on 8 x 40 GB)
-  if (mg::WORLD > 1) mg::release({ "ef2.tok.oh" }, mg::FREE);
+  if (split) mg::release({ "ef2.tok.oh" }, mg::FREE);
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
@@ -392,16 +559,16 @@ static int foldInput(const Opts& o, bool warm) {
   t0 = std::chrono::steady_clock::now();
   float* xd = upload(coords.data(), (size_t)A * 3);
   Confidence conf;
-  if (mg::WORLD > 1) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
+  if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
-    conf = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept);
+    conf = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores);
     mg::release({ "" }, mg::FINAL);
     if (mg::RANK != 0) mg::leave();
     mg::finish();
-    mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr;
+    mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
     if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
-    conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
+    conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept, !warm && opts.scores);   // (z is read by nothing after)
   }
   mem("confidence");
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -412,7 +579,8 @@ static int foldInput(const Opts& o, bool warm) {
     for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
     if (chains) say("  ipTM %.4f", conf.iptm); }
   say("\n");
-  if (!warm) { writePdb(o.dir + "/pdb.template", out, coords, &bf); writeConfidences(out, T, conf, contacts); }
+  try { if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contacts); } }   // (a structure it cannot write: named, and the job ends - #6)
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
   say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
@@ -432,20 +600,24 @@ static bool inputsWindowFlag(const char* f) {
   return true;
 }
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--exact]\n"); return 1; }
+  InferenceOptions options;
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
-  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0;
+  bool savePlm = false;
+  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false; bool seedGiven = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
     if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
-    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--fold-bundle=", 14)) foldBundle = argv[i] + 14;
-    else if (!strncmp(argv[i], "--esmc-bundle=", 14)) esmcBundle = argv[i] + 14;
+    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's esmfold2/, or a float32 export
+    else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
+    else if (!strncmp(argv[i], "--esmc-weights=", 15)) esmcBundle = argv[i] + 15;   // ...and its ESM-C tower
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
+    else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
+    else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
@@ -454,24 +626,38 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
-    else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
+    else if (!strncmp(argv[i], "--seed=", 7)) { seed = strtoull(argv[i] + 7, nullptr, 10); seedGiven = true; }
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
       passes = atoi(argv[i] + 9);
       if (passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
     }
+    else if (int r = options.flag(argv[i])) { if (r < 0) return 1; }
     else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else if (inputsWindowFlag(argv[i])) {}                             // --inputs-window=128: biohub's (the default); 0: dense
-    else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
+    else if (msaDrawFlag(argv[i])) {}                                  // --msa-draw=slot|native (msa.cuh)
+    else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
+  }
+  if (saveEmbeddings && (mg::WORLD > 1 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
+    fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
+    return 1;
+  }
+  if (embeddingsOnly && (options.distogram || options.distogramProbs || options.scores || savePlm)) {   // (it stops at the trunk)
+    fprintf(stderr, "--embeddings-only stops before the distogram and the confidence head: no --distogram-logits, "
+                    "--save-distogram, --confidence-arrays or --save-plm-embeddings\n");
+    return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   // the float32 path held to an oracle holds the atom attention in float32 too (atoms.cuh's ATOM_BF16): the oracles are
   // oracle.py --float32-attention's, the module's one bf16 cast neutralised - with it left in, 6MRR's trunk is 6.5e-5
   // and its first denoiser call 1.1e-4 from the oracle, where in float32 both are 1e-6 (README, "Exactness")
   if (!FAST && !oracle.empty()) ATOM_BF16 = false;
-  if (weights.empty() == (foldBundle.empty() || esmcBundle.empty())) {
-    fprintf(stderr, "--weights=<dir> (LocalFold's tools/native-ref/ef2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
+  // (a float32 export carries the tower; af3-any-model's checkpoint names it beside: --esmc-weights=)
+  if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
+  if (weights.empty() ? foldBundle.empty() || esmcBundle.empty() : !esmcBundle.empty()) {
+    fprintf(stderr, "--weights=<dir> and --esmc-weights=<dir> (af3-any-model's files), or --weights=<a float32 export>\n");
     return 1;
   }
   auto tStart = std::chrono::steady_clock::now();
@@ -479,24 +665,40 @@ static int foldMain(int argc, char** argv) {
   M.hostOnly.insert("token_bonds");                   // (BONDS: its rows' bonded columns, built per fold)
   if (!weights.empty()) M.load(weights);
   else {
-    // a folding model: an exported bundle, or af3-any-model's esmfold2/<name>.bin.zst (its shim beside it, <name>.lm.npz)
-    // read as published through its generated walk (walks.inc, ef2/make_walk.py); the tower an exported bundle or the
-    // blob lm/esmc.bin.zst, its int8 blocks resident either way
-    if (std::string blob = findBlob(foldBundle); blob.empty()) M.loadBundle(foldBundle, "f");
-    else {
+    // a folding model: af3-any-model's esmfold2/<name>.bin.zst (its shim beside it, <name>.lm.npz) read as published
+    // through its generated walk (walks.inc, ef2/make_walk.py); the tower the blob lm/esmc*.bin.zst, its int8 blocks
+    // resident
+    {
+      const std::string blob = findBlob(foldBundle);
       std::string base = blob.substr(blob.rfind('/') + 1);
       base.resize(base.size() - 8);
-      const std::vector<std::string>* walk = base == "esmfold2" ? &walk_esmfold2() : base == "esmfold2_fast" ? &walk_esmfold2_fast() : nullptr;
-      if (!walk) { fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast)\n", foldBundle.c_str(), base.c_str()); return 1; }
-      M.loadBundle(foldBundle, "", [walk](const std::map<std::string, std::vector<long long>>&) { return *walk; });
+      // (af3-any-model's int8 form of a blob - <name>.int8.bin.zst, as the AF3 lineage's - holds the same records
+      // quantised with a scale each, which the loader decodes on the device: the same walk)
+      if (base.size() > 5 && !base.compare(base.size() - 5, 5, ".int8")) base.resize(base.size() - 5);
+      // (ESMFold2.1's blobs are 2.0's records with a retrained confidence head, so they read through 2.0's walks)
+      const std::vector<std::string>* walk = base == "esmfold2" || base == "esmfold2_1" ? &walk_esmfold2()
+                                           : base == "esmfold2_fast" || base == "esmfold2_1_fast" ? &walk_esmfold2_fast() : nullptr;
+      const bool small = base == "esmfold2_lm600m" || base == "esmfold2_lm300m";
+      if (!walk && !small) {
+        fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast, esmfold2_lm600m, esmfold2_lm300m)\n", foldBundle.c_str(), base.c_str());
+        return 1;
+      }
+      M.loadBundle(foldBundle, "", [walk, small, base](const std::map<std::string, std::vector<long long>>& shapes) {
+        return small ? walk_esmfold2_small(shapes, base == "esmfold2_lm600m") : *walk;
+      });
     }
-    M.loadBundle(esmcBundle, "c", nullptr, "", findBlob(esmcBundle).empty() ? "blocks/" : "esmc/blocks/");
+    M.loadBundle(esmcBundle, "c", nullptr, "esmc/blocks/");
   }
   const int weightSegs = (int)M.segs.size();
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   auto tCtx = std::chrono::steady_clock::now();
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes};
+  if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
+  if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
+    fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
+    return 1;
+  }
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options, savePlm, seedGiven};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
@@ -511,7 +713,7 @@ static int foldMain(int argc, char** argv) {
   if (warming) {
     int wt = 0, wa = 0;
     if (sscanf(warmShape.c_str(), "%d,%d", &wt, &wa) != 2 || wt < 1 || wa < 1) { fprintf(stderr, "--warm=T,A\n"); return 1; }
-    // at most 96 tokens (past FUSED256_MIN_TOKENS, so a large input's kernels are the ones warmed): a warm
+    // at most 96 tokens (past fused256MinTokens(), so a large input's kernels are the ones warmed): a warm
     // fold the input's size outlasted the upload it hides behind - 5CAJ's 261 made the fold 0.2 s slower
     if (wt > 96) { wa = std::max(1, (int)((long)wa * 96 / wt)); wt = 96; }
     std::string dir = writeWarmInput(wt, wa);
@@ -534,21 +736,14 @@ static int foldMain(int argc, char** argv) {
   if (FAST) {
     SHARED_FAMILIES = { "ftr.", "ftri.", "cf.", "tri.", "trib.", "tr.", "dtr.", "msa.", "dc.", "dn.", "dg.", "zi.",
                         "embed.", "atom.", "tb." };
-    SHARED_NESTED = { { "dc.", "dtr." } };
+    // (and the denoiser's dn.q and dn.a around its atom and token blocks, the inputs embedder's embed.x around its atom
+    // blocks: only a very large input makes them big enough to be shared)
+    SHARED_NESTED = { { "dc.", "dtr." }, { "dn.", "atom." }, { "dn.", "tb." }, { "embed.", "atom." } };
   }
-  // --fast: the f16 mirrors made now (the ESM-C tower's, the folding bundle's), and the tower's matrices'
-  // f32 copy dropped from the device - 2.2 GB, read only through the mirror on this path
-  size_t dropped = 0;
-  if (FAST) {
-    Wh("f/blocks/0/pairTransition/transition1");
-    if (M.has("c/blocks/0/qkv/weights")) {           // (a resident tower has no float32 copy to drop)
-      Wh("c/blocks/0/qkv/weights");
-      dropped = compactWeights(M.at("c/blocks/0/qkv/weights").seg, towerHalf);
-    }
-  }
+  // --fast: the folding network's f16 mirrors made now (the tower is int8 codes, expanded a GEMM at a time)
+  if (FAST) Wh("f/blocks/0/pairTransition/transition1");
   if (profile) {          // (--profile: the start-up's times too)
     auto now = std::chrono::steady_clock::now();
-    printf("tower f32 copies dropped: %.2f GB\n", dropped / 1e9);
     printf("context %.0f ms, weights up%s %.0f ms\n", std::chrono::duration<double, std::milli>(tCtx - tStart).count(),
            warming ? " and warm-up" : "", std::chrono::duration<double, std::milli>(now - tCtx).count());
   }
@@ -557,20 +752,25 @@ static int foldMain(int argc, char** argv) {
     // takes them: --out, --seed, --steps, --passes, the sampler's, --frames, --inputs-window, --profile, and the
     // precision where it is the server's, each job from the server's own. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this
     // loop had no else, and a flag it did not know folded as though it were not there
-    const int window0 = INPUTS_HALF_WINDOW;
+    const int window0 = INPUTS_HALF_WINDOW; const std::string draw0 = EF2_MSA_DRAW;
     serveJobs(serveDir, "ef2", [&](const std::string& input, const std::vector<std::string>& flags) {
-      Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0;
+      Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0; EF2_MSA_DRAW = draw0;
+      bool jobDefaults = false, jobPasses = false;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
-        else if (!f.compare(0, 7, "--seed=")) j.seed = strtoull(f.c_str() + 7, nullptr, 10);
+        else if (!f.compare(0, 7, "--seed=")) { j.seed = strtoull(f.c_str() + 7, nullptr, 10); j.seedGiven = true; }
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 9, "--passes=")) {
+          jobPasses = true;
           j.passes = atoi(f.c_str() + 9);
           if (j.passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
         }
+        else if (int r = j.options.flag(f)) { if (r < 0) return 1; }
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (inputsWindowFlag(f.c_str())) {}
+        else if (msaDrawFlag(f.c_str())) {}
         else if (f == "--profile") j.profile = true;
         else if (f == "--fast" || f == "--exact") {
           if ((f == "--exact") == FAST) {
@@ -581,11 +781,12 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
-                          "--passes, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
+                          "--passes, --defaults, --msa-draw, inference and sampler options, --frames, --inputs-window, --profile); the rest are the server's, given "
                           "when it starts\n", f.c_str());
           return 1;
         }
       }
+      if (jobDefaults && !jobPasses) j.passes = RUN_DEFAULT_PASSES;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);
@@ -609,7 +810,7 @@ static int foldMain(int argc, char** argv) {
   printf("loaded in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
   int rc = foldInput(o, false);
   if (DETACH && rc == 0) { printf("ef2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
-  finish(rc);
+  return rc;
 }
 
 // `esmfold2 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
@@ -626,6 +827,11 @@ int main(int argc, char** argv) {
         }
     mg::launch(world);
   }
-  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("ef2", argc, argv, foldMain);
+  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
+    int rc = lf::standalone::main("ef2", argc, argv, foldMain);
+    for (int i = 1; i < argc; ++i)
+      if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { inferenceHelp(); break; }
+    return rc;
+  }
   return foldMain(argc, argv);
 }

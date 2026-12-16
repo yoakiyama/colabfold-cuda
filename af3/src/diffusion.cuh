@@ -184,17 +184,17 @@ __global__ void chaiStructurePairK(const float* __restrict__ trunkPair, int Czt,
 }
 // a dense rank of a per-token id (torch.unique(..., return_inverse=True)), uploaded once per input
 inline const int* denseRank(const std::string& key) {
-  static LF_TLS std::map<std::string, std::pair<const int*, int*>> cache;
-  const int* host = M.i(key); size_t n = M.len(key);
+  static LF_TLS std::map<std::string, std::pair<int, int*>> cache;
+  const int* host = M.i(key); size_t n = M.len(key); const int seg = M.at(key).seg;
   auto it = cache.find(key);
-  if (it != cache.end() && it->second.first == host) return it->second.second;
+  if (it != cache.end() && it->second.first == seg) return it->second.second;
   std::vector<int> sorted(host, host + n); std::sort(sorted.begin(), sorted.end());
   sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
   std::vector<int> rank(n);
   for (size_t k = 0; k < n; ++k) rank[k] = (int)(std::lower_bound(sorted.begin(), sorted.end(), host[k]) - sorted.begin());
   int* d = (int*)upload((const float*)rank.data(), n);
   if (it != cache.end()) CK(cudaFree(it->second.second));
-  cache[key] = { host, d };
+  cache[key] = { seg, d };
   return d;
 }
 // chai-1 closes both conditioning tracks with an affine LayerNorm (af3-any-model diffusion_head.py), and has no
@@ -240,16 +240,17 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     // a trunk pair parked in host memory (af3.cu, a card short of room) is read a chunk of rows at a time:
     // each chunk copied up, and `trunkPair` a base the chunk's own row offsets land inside
     const bool fromHost = streamed && !trunkPair;
-    if (fromHost && !PARK_HOST) { fprintf(stderr, "the conditioning has no trunk pair\n"); exit(1); }
-    // ...and a bf16 one (TRUNK_PAIR16), parked or on the device, is widened a chunk of rows at a time
-    if (TRUNK_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); exit(1); }
-    const bool rows16 = streamed && TRUNK_PAIR16;
+    if (fromHost && !PARK_HOST) { fprintf(stderr, "the conditioning has no trunk pair\n"); lfExit(1); }
+    // ...and a bf16 one (DIFF_PAIR16: the trunk's, or OpenDDE's structural pair), parked or on the device, is widened a
+    // chunk of rows at a time
+    if (DIFF_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
+    const bool rows16 = streamed && DIFF_PAIR16;
     const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
     float* trunkRows = fromHost || rows16 ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
     __nv_bfloat16* stage16 = rows16 && fromHost ? scratch<__nv_bfloat16>("dc.trunkRows16", per * Czt) : nullptr;
     // (several GPUs on a sharded pair: this rank's rows only, sh::DLO..; streamed, off the bf16 slab's base)
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
-    if (sh::DLO >= 0 && !rows16) { fprintf(stderr, "a sharded pair's conditioning is streamed off its bf16 rows\n"); exit(1); }
+    if (sh::DLO >= 0 && !rows16) { fprintf(stderr, "a sharded pair's conditioning is streamed off its bf16 rows\n"); lfExit(1); }
     const size_t hostBase = sh::DLO >= 0 ? pBeg : 0;   // (a sharded rank parks its own rows alone, from its first)
     for (size_t p0 = pBeg; p0 < pEnd; p0 += per) {
       size_t r = std::min(per, pEnd - p0);
@@ -310,7 +311,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
     int sw = Cst + F + (pad ? 2 : 0);
     if (lenW(P + ".singleCondInitialNormScale") != (size_t)sw) {
-      fprintf(stderr, "single conditioning: the LayerNorm is %zu wide, the features %d\n", lenW(P + ".singleCondInitialNormScale"), sw); exit(1);
+      fprintf(stderr, "single conditioning: the LayerNorm is %zu wide, the features %d\n", lenW(P + ".singleCondInitialNormScale"), sw); lfExit(1);
     }
     float* f1 = scratch<float>("dc.f1", (size_t)n * sw);
     concatPadK<<<blocks((size_t)n * sw), 256, 0, STREAM>>>(trunkSingle, Cst, targetFeat, F, f1, n,
@@ -690,7 +691,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
   } else if constexpr (std::is_same_v<TI, float>) {
     if (ADA_RAW) gatedAddAdaLnK<TO, true><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
     else gatedAddAdaLnK<TO><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
-  } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); exit(1); }
+  } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); lfExit(1); }
 }
 // x += y * sigmoid(gate) with the gate read at a row stride, row r % period
 template <class TI>
@@ -872,6 +873,28 @@ layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t 
   for (int c = lane; c < C; c += 32) out[row * C + c] = __float2half((__ldg(x + c) - mean) * inv * __ldg(scale + c));
 }
 inline LF_TLS half* PN16_GIVEN = nullptr;     // a streamed preparation's LayerNorm'd pair (prepareTransformer)
+// OpenDDE's structural-token attention bias [i][j] (the expander's, structural.cuh), added to every head's pair logits in
+// every diffusion transformer block, as genuine OpenDDE's DiffusionTransformer takes extra_attn_bias and af3-any-model's
+// extra_pair_bias; null for every other model. Set by the fold before the conditioning is prepared.
+// 🔴 MISSING UNTIL 2026-12-04: the expander built it and only the refiner and the confidence head read it - against
+// genuine on CASP17 30zr (fp32, identical inputs) the denoiser's last-steps correction was 17% off (0.27% with it)
+inline LF_TLS const float* DIFF_EXTRA_BIAS = nullptr;
+__global__ void addExtraBiasK(float* L, const float* B, size_t pairs, int heads) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= pairs * heads) return;
+  L[t] += B[t % pairs];
+}
+// the f16 form: [h][i][stride], log2(e)-scaled, rows [0, rows) of n, columns past n left zero
+__global__ void addExtraBiasHalfK(half* out, const float* B, int heads, int n, int rows, int stride) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)heads * rows * stride) return;
+  int j = (int)(t % stride), i = (int)((t / stride) % rows);
+  if (j >= n) return;
+  out[t] = __float2half(__half2float(out[t]) + B[(size_t)i * n + j] * LOG2E);
+}
+inline void addExtraBiasHalf(half* out, int heads, int n, int stride) {
+  if (DIFF_EXTRA_BIAS && out) addExtraBiasHalfK<<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(out, DIFF_EXTRA_BIAS, heads, n, n, stride);
+}
 inline void refreshSuperBlockBias(int sb, int n);
 inline void refreshBlockBias(int b, int n);
 struct TransformerCache {
@@ -927,6 +950,10 @@ inline void prepareTransformer(const float* pairCond, int n) {
           Cc, C);
         CK(cudaMemcpyAsync(wn + (size_t)Cc * ldn + (size_t)b * 4 * C + slot * 2 * C, ADA_RAW ? ones(C) : W(pre + "SingleCondScaleBias"),
                            C * 4, cudaMemcpyDeviceToDevice, STREAM));
+        // ...and the shift's bias beside it, where a model has one (helico: its norm_s bias's shift half, a constant)
+        if (hasW(pre + "SingleCondShift"))
+          CK(cudaMemcpyAsync(wn + (size_t)Cc * ldn + (size_t)b * 4 * C + slot * 2 * C + C, W(pre + "SingleCondShift"),
+                             C * 4, cudaMemcpyDeviceToDevice, STREAM));
         // the zero-init gate: raw weights and its bias
         CK(cudaMemcpy2DAsync(wr + (size_t)b * 2 * C + slot * C, ldr * 4, W(pre + "AdaptiveZeroCondWeights"), C * 4,
                              C * 4, Cc, cudaMemcpyDeviceToDevice, STREAM));
@@ -951,7 +978,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
   // every block's now where they fit with room to spare, else a super block at a time in the step
   const bool given = pairCond == nullptr;
-  if (given && !(DIFF_HALF && PN16_GIVEN)) { fprintf(stderr, "a streamed preparation needs the f16 path\n"); exit(1); }
+  if (given && !(DIFF_HALF && PN16_GIVEN)) { fprintf(stderr, "a streamed preparation needs the f16 path\n"); lfExit(1); }
   if (DIFF_HALF && (given || shortPair(pairs, Cz))) {
     // as many super blocks' biases kept as the card has room for (what an earlier fold's bias and f16-pair buffers
     // hold counted), the rest made in the step - all or nothing it was: at 4,000 tokens the 12.3 GB of every
@@ -998,7 +1025,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
       return;
     }
   }
-  if (given) { fprintf(stderr, "a streamed preparation reached the whole-pair path\n"); exit(1); }
+  if (given) { fprintf(stderr, "a streamed preparation reached the whole-pair path\n"); lfExit(1); }
   float* pn = scratch<float>("dt.pn", pairs * Cz);
   layerNormSlow(pairCond, pn, pairs, Cz, W(T + ".pairInputLayerNormScale"), nullptr);
   float* flat = scratch<float>("dt.flat", pairs * perSuper * heads);
@@ -1023,14 +1050,17 @@ inline void prepareTransformer(const float* pairCond, int n) {
           static LF_TLS int granted = 0;
           if (smem > 48 * 1024 && smem > granted) { smemAttr(flatToBiasSuperK, smem); granted = smem; }
           flatToBiasSuperK<<<dim3((unsigned)((tc.stride + 31) / 32), (unsigned)n), 256, smem, STREAM>>>(flat, sp, perSuper, heads, n, tc.stride, 0);
+          for (int k = 0; k < perSuper; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
         }
       } else {
         flatToBiasHalfK<<<blocks((size_t)heads * n * tc.stride), 256, 0, STREAM>>>(flat, tc.biasHalf[b], b % perSuper,
                                                                                 perSuper, heads, n, tc.stride);
+        addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
       }
     } else {
       tc.pairLogits[b] = scratch<float>("dt.pl" + std::to_string(b), (size_t)heads * pairs);
       atomLogitsLayoutK<<<blocks((size_t)heads * pairs), 256, 0, STREAM>>>(flat, tc.pairLogits[b], b % perSuper, perSuper, 1, heads, n, n);
+      if (DIFF_EXTRA_BIAS) addExtraBiasK<<<blocks((size_t)heads * pairs), 256, 0, STREAM>>>(tc.pairLogits[b], DIFF_EXTRA_BIAS, pairs, heads);
     }
   }
   tc.n = n; tc.ready = true;
@@ -1138,7 +1168,7 @@ inline void refreshSuperBlockBias(int sb, int n) {
   int ri = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(Cz, ps * heads))));
   std::string w = "diffusion.transformer.superBlocks." + std::to_string(sb) + ".pairLogitsProjection";
   SuperBias sp{};
-  if (ps > 8) { fprintf(stderr, "a super block of %d blocks (8 at most)\n", ps); exit(1); }
+  if (ps > 8) { fprintf(stderr, "a super block of %d blocks (8 at most)\n", ps); lfExit(1); }
   for (int b = sb * ps; b < (sb + 1) * ps; ++b) sp.p[b % ps] = b < tc.nblocks ? tc.biasHalf[b] : nullptr;
   // (several GPUs on a sharded pair: this rank's query rows, pn16 holding them from 0, each plane rowsB high)
   const int rowsB = sh::DLO >= 0 ? sh::DROWS : n;
@@ -1146,6 +1176,7 @@ inline void refreshSuperBlockBias(int sb, int n) {
     constexpr int smem = (64 * (128 + 8) + 128 * (64 + 8)) * 2;
     if (rowsB) pairBiasSuperK<128, 64><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
                  tc.pn16, Wh(w), sp, heads, n, tc.stride, 0, rowsB);
+    for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
     return;
   }
   float* flatc = scratch<float>("dt.flat", (size_t)ri * n * ps * heads);
@@ -1159,6 +1190,7 @@ inline void refreshSuperBlockBias(int sb, int n) {
     flatToBiasSuperK<<<dim3((unsigned)((tc.stride + 31) / 32), (unsigned)r), 256, smem, STREAM>>>(flatc, sp, ps, heads, n, tc.stride, i0,
                                                                                                rowsB);
   }
+  for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
 }
 // block b's biases alone (TransformerCache::oneBlock): its 16 heads' columns of the super block's projection
 inline void refreshBlockBias(int b, int n) {
@@ -1169,6 +1201,7 @@ inline void refreshBlockBias(int b, int n) {
   constexpr int smem = (64 * (128 + 8) + 128 * (16 + 8)) * 2;
   if (rowsB) pairBiasSuperK<128, 16><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
                tc.pn16, Wh(w) + (size_t)(b % ps) * heads, sp, heads, n, tc.stride, 0, rowsB, ps * heads);
+  addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
 }
 // several GPUs, the tokens split (one sample): this rank's rows [lo, hi) of k and v (qkvg's columns [Wd, 3Wd)) written into
 // every other rank's inbox - PUSHED, as every exchange here (a read of another GPU's memory through a PCIe host bridge ran
@@ -1288,7 +1321,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* P = std::is_same_v<T, half> ? nullptr : scratch<T>("dt.P", (size_t)heads * pairs);
   // (several GPUs on a sharded pair: o shared, each rank's query rows all-gathered - sized for ten samples, the batch's most)
   const bool shardedQ = sh::DLO >= 0;
-  if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); exit(1); }
+  if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); lfExit(1); }
   mg::Shared* oS = shardedQ && !tok ? &mg::shared("sh.dt.o", (std::is_same_v<T, half> ? padRows16((size_t)n * 10) : (size_t)n * 10) * Wd * sizeof(T)) : nullptr;
   T* o = oS ? (T*)oS->local : scratch<T>("dt.o", prows * Wd);
   T* att = scratch<T>("dt.att", prows * C);
@@ -1629,7 +1662,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
                         prevAttGate, b == 0 && preNorm0);
   }
   float* upd = scratch<float>("dec.upd", qRows * 3);
-  if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); exit(1); }
+  if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
   const bool hasTr2Last = !d.blocks.empty() && hasW(Dd + ".blocks." + std::to_string(d.blocks.size() - 1) + ".Transition2");
   const float* prevGate = d.blocks.empty() ? nullptr : d.blocks.back().tg + r0 * C;
   const float* prevAttGate = (!d.blocks.empty() && st.noResidual) ? d.blocks.back().zg + r0 * C : nullptr;
@@ -1687,6 +1720,7 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
@@ -1718,7 +1752,8 @@ inline size_t diffusionBiasBytes(size_t n) {
   return nSB * perSuper * heads * n * ((n + 7) / 8 * 8) * 2;
 }
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
-                                      const float* seqMask, int n) {
+                                      const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
+  DIFF_PAIR16 = pair16;     // (the pair's storage, for the conditioning: diffusionConditioning)
   DiffusionFold f{ trunkSingle, trunkPair, targetFeat, seqMask, n, {}, {} };
   DCACHE.ready = false;
   setNoise(SIGMA_DATA);
@@ -1727,10 +1762,10 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
   size_t pairs = (size_t)n * n;
   const bool shardedPair = sh::DLO >= 0;
   if (shardedPair && !(DIFF_HALF && hasW(E + ".embedTrunkPairCond"))) {
-    fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); exit(1);
+    fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); lfExit(1);
   }
-  // (and always for a bf16 trunk pair - TRUNK_PAIR16 - which the conditioning reads only streamed)
-  if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || TRUNK_PAIR16) && hasW(E + ".embedTrunkPairCond")) {
+  // (and always for a bf16 pair - pair16 - which the conditioning reads only streamed)
+  if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || pair16) && hasW(E + ".embedTrunkPairCond")) {
     // a card short of room: the conditioning pair streamed - each chunk of rows straight into the
     // encoder's pair projection and the transformer's f16 LayerNorm'd pair, never the f32 pair whole
     // (9 GB at 4192 tokens, beside the trunk's)
@@ -1792,7 +1827,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
   int S = (int)levels.size(), n = f.n;
   int Cs = (int)M.meta(P + ".seqChannels"), Cse = (int)M.meta("diffusion.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
-  if (Cs != Cse) { fprintf(stderr, "conditioning width %d against %d\n", Cs, Cse); exit(1); }
+  if (Cs != Cse) { fprintf(stderr, "conditioning width %d against %d\n", Cs, Cse); lfExit(1); }
   if (!DCACHE.ready) diffusionConditioning(f.trunkSingle, f.trunkPair, f.targetFeat, SIGMA_DATA, n);   // the base
   // every step's at once is steps x tokens rows - 1.8 GB at 100 steps and 2900 tokens - so where that does
   // not fit with room to spare each step makes its own (denoiseCore's !usePre path; a few small kernels)
@@ -1948,7 +1983,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   if (!f.preWanted.empty() && f.calls >= 1) { std::vector<float> l; l.swap(f.preWanted); precomputeNow(f, l); }
   if (f.usePre) {           // this step's precomputed conditioning, into the buffers the step reads
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
-    if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); exit(1); }
+    if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
@@ -1973,7 +2008,14 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     if (!noiseParams) setNoise(noiseLevel);
     CK(cudaMemcpyAsync(noiseParams, deviceLevel, 4, cudaMemcpyDeviceToDevice, STREAM));
   } else setNoise(noiseLevel);
-  if (!GRAPHS || STAGES || f.calls++ == 0) return denoiseCore(f, positionsNoisy, noiseLevel);
+  // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
+  // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
+  // size's capture died asking for dn.scaled)
+  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
+  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+    f.eagerInput = positionsNoisy; f.eagerNs = NS;
+    return denoiseCore(f, positionsNoisy, noiseLevel);
+  }
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) CK(cudaGraphExecDestroy(f.graph));
     cudaGraph_t g;

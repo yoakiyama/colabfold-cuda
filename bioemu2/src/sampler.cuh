@@ -382,7 +382,9 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
   const size_t condTStride = (size_t)rowsT1 * (6 * Dt);
   const size_t cqcStride   = (size_t)(d.T + 1) * (2 * Dc + Ca);
   const size_t cscStride   = (size_t)rowsT1 * (2 * Dc + Dt);
-  const size_t perStepCondBytes = (size_t)d.layers * (condAStride + condTStride + cqcStride + cscStride) * 4;
+  // (and computeStepCondBatch's four normalised inputs a layer, be2.dn.cnhAll / cnAll: they grow with the batch too)
+  const size_t normBytes = (size_t)4 * (d.T + 1) * Dt * (GEMM_HALF ? 2 : 4);
+  const size_t perStepCondBytes = (size_t)d.layers * ((condAStride + condTStride + cqcStride + cscStride) * 4 + normBytes);
   while (condBatch > 1 && !roomFor((size_t)condBatch * perStepCondBytes + (1ull << 30))) condBatch >>= 1;
   float* condAAll = scratch<float>("be2.dn.condA", (size_t)d.layers * condBatch * condAStride);
   float* condTAll = scratch<float>("be2.dn.condT", (size_t)d.layers * condBatch * condTStride);
@@ -605,9 +607,9 @@ inline std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d,
 // the records of pdb.template (export_input.mjs) with these coordinates
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
   std::ifstream in(templatePath);
-  if (!in) { fprintf(stderr, "no %s (cpp/featurise/bioemu2-featurise writes it)\n", templatePath.c_str()); exit(1); }
-  FILE* f = fopen(out.c_str(), "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); exit(1); }
+  if (!in) { fprintf(stderr, "no %s (cpp/featurise/bioemu2-featurise writes it)\n", templatePath.c_str()); lfExit(1); }
+  FILE* f = openOut(out, "w");
+  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); lfExit(1); }
   fprintf(f, "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head - the B-factor column is zero, not a pLDDT\n");
   std::string line;
   while (std::getline(in, line)) {

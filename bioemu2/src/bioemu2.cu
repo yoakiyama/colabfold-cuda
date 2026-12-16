@@ -17,6 +17,7 @@
 #include "../../cpp/bioemu2/src/potentials_yaml.h"
 #include "vjp.cuh"
 #include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/structure.h"
 #include <thread>
 #include <chrono>
 #include <unistd.h>
@@ -33,7 +34,8 @@ static std::string readText(const std::string& path) {
 }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb"; uint64_t seed = 0; int samples = 5; int steps = 200;
-              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials; };
+              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials;
+              bool defaults = false, samplesGiven = false, seedGiven = false; };
 
 // ---- steering: the input's tables (steer/*, steering-tables.js's, the featuriser's --steering) as steer.h reads them
 static be2steer::Tables steerTables() {
@@ -221,7 +223,26 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
 
 
 static std::string stemOf(const std::string& pdb) {
-  return pdb.size() > 4 && pdb.substr(pdb.size() - 4) == ".pdb" ? pdb.substr(0, pdb.size() - 4) : pdb;
+  return pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
+}
+
+static void writeStructure(const std::string& dir, const std::string& path, const std::vector<float>& x) {
+  if (!cifPath(path)) { writePdb(dir + "/pdb.template", path, x); return; }
+  const Json j = Json::parse(readText(dir + "/confidence.template.json"));
+  if (!j.get("atoms")) throw std::runtime_error("Re-featurise this BioEmu2 input to write mmCIF");
+  std::vector<ScoreAtom> atoms;
+  for (auto& row : j.get("atoms")->arr) {
+    const auto& v = row.arr;
+    ScoreAtom a;
+    a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num;
+    a.res = a.comp = v[3].str; a.name = v[4].str; a.element = v[5].str;
+    a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
+    atoms.push_back(a);
+  }
+  std::vector<std::pair<size_t, size_t>> bonds;
+  for (auto& pair : j.get("bonds")->arr) bonds.push_back({(size_t)pair.arr[0].num, (size_t)pair.arr[1].num});
+  try { writeCif(path, x, nullptr, atoms, bonds); }   // (a file it cannot write: named, and the job ends - #6)
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
 }
 
 // <stem>_confidences.json and <stem>_summary_confidences.json, AlphaFold 3's layout as the other ports write it:
@@ -229,15 +250,15 @@ static std::string stemOf(const std::string& pdb) {
 // PAE or pTM, because the checkpoint has no confidence head; they are null, not invented
 static void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
   std::ifstream in(dir + "/confidence.template.json");
-  if (!in) { fprintf(stderr, "no %s/confidence.template.json (cpp/featurise/bioemu2-featurise writes it)\n", dir.c_str()); exit(1); }
+  if (!in) { fprintf(stderr, "no %s/confidence.template.json (cpp/featurise/bioemu2-featurise writes it)\n", dir.c_str()); lfExit(1); }
   Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
   std::vector<int> order; for (auto& v : j.get("tokens")->arr) order.push_back((int)v.num);
   const int n = (int)order.size();
-  if (n != T) { fprintf(stderr, "confidence.template.json names %d tokens of %d\n", n, T); exit(1); }
+  if (n != T) { fprintf(stderr, "confidence.template.json names %d tokens of %d\n", n, T); lfExit(1); }
   std::vector<float> c((size_t)n * n);
   for (int i = 0; i < n; ++i) for (int k = 0; k < n; ++k) c[(size_t)i * n + k] = contacts[(size_t)order[i] * T + order[k]];
   const std::string stem = stemOf(pdb);
-  FILE* f = fopen((stem + "_confidences.json").c_str(), "w");
+  FILE* f = openOut(stem + "_confidences.json", "w");
   std::string s = "{\"contact_probs\": ";
   appendMatrix2(s, c.data(), n);
   fwrite(s.data(), 1, s.size(), f);
@@ -248,7 +269,7 @@ static void writeConfidences(const std::string& dir, const std::string& pdb, int
   for (int i = 0; i < n; ++i) fprintf(f, "%s%d", i ? ", " : "", (int)res[i].num);
   fprintf(f, "],\n \"note\": \"BioEmu2 has no confidence head: pLDDT, PAE and pTM are not predicted\"}\n");
   fclose(f);
-  f = fopen((stem + "_summary_confidences.json").c_str(), "w");
+  f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{\"ptm\": null, \"iptm\": null, \"mean_plddt\": null, \"ranking_score\": null,"
              " \"note\": \"BioEmu2 has no confidence head\"}\n");
   fclose(f);
@@ -274,7 +295,10 @@ static double checkRealAtoms(const char* label, const float* d, const std::strin
   printf("  %-30s relRMS %.3e\n", label, r);
   return r;
 }
-static int foldInput(const Opts& o) {
+static int foldInput(const Opts& given) {
+  // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
+  Opts o = given;
+  if (!o.seedGiven && M.has("job.seed")) o.seed = (uint64_t)M.meta("job.seed");
   SAMPLER_COND.forget();       // (a fold's conditioning is its own: sampler.cuh)
   GEMM_HALF = false;
   auto t0 = std::chrono::steady_clock::now();
@@ -453,8 +477,9 @@ static int foldInput(const Opts& o) {
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     const std::string stem = stemOf(o.out);
     for (size_t k = 0; k < out.size(); ++k) {
-      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + ".pdb";
-      writePdb(o.dir + "/pdb.template", path, out[k]);
+      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
+      try { writeStructure(o.dir, path, out[k]); }   // (a structure it cannot write: named, and the job ends - #6)
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     }
     writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
@@ -468,9 +493,10 @@ static int foldInput(const Opts& o) {
 // a fold's own settings, as a cold fold and a served job both take them
 static bool flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
-  else if (!f.compare(0, 7, "--seed=")) o.seed = strtoull(f.c_str() + 7, nullptr, 10);
+  else if (!f.compare(0, 7, "--seed=")) { o.seed = strtoull(f.c_str() + 7, nullptr, 10); o.seedGiven = true; }
   else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
-  else if (!f.compare(0, 10, "--samples=")) o.samples = atoi(f.c_str() + 10);
+  else if (!f.compare(0, 10, "--samples=")) { o.samples = atoi(f.c_str() + 10); o.samplesGiven = true; }
+  else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
   else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
   else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
@@ -482,7 +508,10 @@ static bool flagInto(const std::string& f, Opts& o) {
   return true;
 }
 // what a fold's settings may be, refused by name
-static bool optsValid(const Opts& o) {
+// --defaults: the vendor's own CLI (bioemu2 cli.py: --num-samples 8, sampler edm, each sampler's 200 steps, and
+// model.py's num_steps_recycle 3, i.e. 4 passes) - only its sample count differs from this port's
+static bool optsValid(Opts& o) {
+  if (o.defaults && !o.samplesGiven) o.samples = 8;
   if (o.steps < 2) { fprintf(stderr, "BioEmu2 samples with at least 2 steps, got %d\n", o.steps); return false; }
   if (o.sampler != "edm" && o.sampler != "edm_gd" && o.sampler != "edm_fk" && o.sampler != "edm_fkc") {
     fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
@@ -494,7 +523,7 @@ static bool optsValid(const Opts& o) {
 static int foldMain(int argc, char** argv) {
   if (argc < 2 || !strncmp(argv[1], "--", 2)) {
     fprintf(stderr, "usage: cf-bioemu2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--samples=5]"
-                    " [--steps=200] [--seed=N] [--step-scale=S] [--fast] [--serve=<dir>]\n");
+                    " [--steps=200] [--seed=N] [--step-scale=S] [--exact] [--serve=<dir>]\n");
     return 1;
   }
   Opts o; o.dir = argv[1];
@@ -503,7 +532,7 @@ static int foldMain(int argc, char** argv) {
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
+    if (ex && fa) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
     fast = !ex; }
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -513,7 +542,7 @@ static int foldMain(int argc, char** argv) {
     else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
     else if (a == "--fast" || a == "--exact") {}   // (above)
     else if (!a.compare(0, 8, "--serve=")) serveDir = a.substr(8);
-    else if (!flagInto(a, o)) { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
+    else if (!flagInto(a, o)) { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (weights.empty()) { fprintf(stderr, "--weights=<dir holding bioemu2*.bin.zst>\n"); return 1; }
   if (!optsValid(o)) return 1;
@@ -567,11 +596,14 @@ static int foldMain(int argc, char** argv) {
   M.load(o.dir);
   if (!o.oracle.empty()) M.load(o.oracle);
   for (int sgi = weightSegs; sgi < (int)M.segs.size(); ++sgi) M.upload(sgi);
-  finish(foldInput(o));
+  return foldInput(o);
 }
 
 int main(int argc, char** argv) {
-  processSettings(argc, argv);  // (the process's own flags, out of argv: af3/src/common.cuh)
+  // (the process's own flags, out of argv: af3/src/common.cuh) - FP8 off unless --fp8: on an L4, 16 equilibrium
+  // samples of 5CAJ paired with --exact moved a median 0.268 A (max 1.136) with it and 0.014 A without, for 0.5 s of a
+  // 47 s job (dev/bioemu2.md, issue #19)
+  processSettings(argc, argv, false);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("bioemu2", argc, argv, foldMain);
   return foldMain(argc, argv);
 }

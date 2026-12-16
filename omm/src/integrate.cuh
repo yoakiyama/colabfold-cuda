@@ -272,6 +272,8 @@ struct StepArgs {
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
     int ovCap;                                      // overflow atoms a step at most (past it: a relist)
+    const double4* fslotD = nullptr; double4* posqD = nullptr; const double4* fD = nullptr;   // (fD: a double context's force sums, in f's place)   // the engine in double (stepUnitsD..): its slots' forces, and the positions it takes, in double
+    const double* nhScale = nullptr; double* keBins = nullptr;   // Nose-Hoover's two passes (stepUnitsKick, stepUnitsRest): the velocities' scale, the kinetic energy's bins
     int* blown = nullptr; float far2 = 3e38f;       // a position not finite, or past sqrt(far2) from the list's reference: *blown set
                                                     // and the engine given the reference in its place (Nonbonded::checkFlags fails)
 };
@@ -343,9 +345,13 @@ __device__ __forceinline__ void shakeStar(const Cluster& C, const double3* x0, c
         if (done) break;
     }
 }
-__global__ void stepUnits(StepArgs A) {
+// PH 0: the whole Langevin step. Nose-Hoover's two passes, the chain between them (the plugin's ommChain): 1 - the kick
+// and the velocities' constraints alone, the velocities stored and their kinetic energy summed into keBins (PBINS of
+// them); 2 - the rest of the step from those velocities, scaled by *nhScale where the Langevin step has its friction and noise
+template <int PH, bool DBL = false>
+__device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
     int u = blockIdx.x * blockDim.x + threadIdx.x;
-    double px = 0, py = 0, pz = 0; bool mv = false; float drift = 0.f;
+    double px = 0, py = 0, pz = 0, ke = 0; bool mv = false; float drift = 0.f;
     if (u < A.nunits) {
         const Unit U = A.units[u];
         double3 x0[4], v0[4], xp[4]; double w[4];
@@ -360,7 +366,7 @@ __global__ void stepUnits(StepArgs A) {
 #pragma unroll
         for (int a = 0; a < 4; a++) ia[a] = U.atom[a];
 #pragma unroll
-        for (int a = 0; a < 4; a++) { const int i = ia[a]; x0[a] = A.x[i]; v0[a] = A.v[i]; fg[a] = A.f[i]; so[a] = A.slotOf[i]; }
+        for (int a = 0; a < 4; a++) { const int i = ia[a]; x0[a] = A.x[i]; v0[a] = A.v[i]; if (PH != 2) { fg[a] = A.f[i]; so[a] = A.slotOf[i]; } }
         const UnitShape S = A.shapes[U.shape];
         Cluster C; C.na = S.na; C.nc = S.nc; C.water = S.water; C.dOH = S.dOH; C.dHH = S.dHH;
 #pragma unroll
@@ -368,19 +374,34 @@ __global__ void stepUnits(StepArgs A) {
 #pragma unroll
         for (int k = 0; k < 3; k++) C.d2[k] = S.d2[k];
 #pragma unroll
-        for (int a = 0; a < 4; a++) { const float4 h = A.fslot[so[a]]; fg[a].x += h.x; fg[a].y += h.y; fg[a].z += h.z; }
+        for (int a = 0; a < 4; a++) { if (PH == 2 || DBL) continue; const float4 h = A.fslot[so[a]]; fg[a].x += h.x; fg[a].y += h.y; fg[a].z += h.z; }
+        double fd[4][3];
+#pragma unroll
+        for (int a = 0; a < 4; a++) { if (PH == 2 || !DBL) continue; const double4 h = A.fslotD[so[a]]; double4 b = make_double4(fg[a].x, fg[a].y, fg[a].z, 0); if (A.fD) b = A.fD[ia[a]]; fd[a][0] = b.x + h.x; fd[a][1] = b.y + h.y; fd[a][2] = b.z + h.z; }
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             if (a >= C.na) { w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0); continue; }
+            if (PH == 2) continue;
             double3 vv = v0[a];
-            vv.x -= cx; vv.y -= cy; vv.z -= cz;
-            vv.x += IC.dt * fg[a].x * w[a]; vv.y += IC.dt * fg[a].y * w[a]; vv.z += IC.dt * fg[a].z * w[a];   // (w 0: no force)
+            if (w[a] != 0) { vv.x -= cx; vv.y -= cy; vv.z -= cz; }
+            if (DBL) { vv.x += IC.dt * fd[a][0] * w[a]; vv.y += IC.dt * fd[a][1] * w[a]; vv.z += IC.dt * fd[a][2] * w[a]; }
+            else { vv.x += IC.dt * fg[a].x * w[a]; vv.y += IC.dt * fg[a].y * w[a]; vv.z += IC.dt * fg[a].z * w[a]; }   // (w 0: no force)
             v0[a] = vv;
         }
+        if (PH != 2) {
         if (C.water) velocityConstraints<true, 3>(x0, v0, w);
         else if (C.nc == 1) velocityConstraints<false, 1>(x0, v0, w);
         else if (C.nc == 2) velocityConstraints<false, 2>(x0, v0, w);
         else if (C.nc == 3) velocityConstraints<false, 3>(x0, v0, w);
+        }
+        if (PH == 1) {
+#pragma unroll
+            for (int a = 0; a < 4; a++) {
+                if (a >= C.na) continue;
+                A.v[ia[a]] = v0[a];
+                if (w[a] != 0) ke += 0.5 * (v0[a].x * v0[a].x + v0[a].y * v0[a].y + v0[a].z * v0[a].z) / w[a];
+            }
+        } else {
         const double hdt = 0.5 * IC.dt;
 #pragma unroll
         for (int a = 0; a < 4; a++) {   // the drift and the thermostat
@@ -388,9 +409,12 @@ __global__ void stepUnits(StepArgs A) {
             double3 p = x0[a], vv = v0[a];
             if (w[a] != 0) {
                 p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
+                if (PH == 2) { const double sc = *A.nhScale; vv.x *= sc; vv.y *= sc; vv.z *= sc; }
+                else {
                 double3 gn = gauss3(IC.seed, C.atom[a], st);
                 double b = sqrt(IC.kT * (1 - IC.a * IC.a) * w[a]);
                 vv.x = IC.a * vv.x + b * gn.x; vv.y = IC.a * vv.y + b * gn.y; vv.z = IC.a * vv.z + b * gn.z;
+                }
                 p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
             }
             // the constraints' velocity correction is (xp - xu) / dt: -xu / dt now, + xp / dt after them (in double
@@ -410,6 +434,7 @@ __global__ void stepUnits(StepArgs A) {
             A.x[i] = xp[a]; A.v[i] = vv;
             pf[a] = make_float3((float)xp[a].x, (float)xp[a].y, (float)xp[a].z);
             float4* q4 = A.posq + i; q4->x = pf[a].x; q4->y = pf[a].y; q4->z = pf[a].z;
+            if (DBL) { double4* qd = A.posqD + i; qd->x = xp[a].x; qd->y = xp[a].y; qd->z = xp[a].z; }
             const double m = w[a] != 0 ? 1 / w[a] : 0; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
         }
         if (A.ref) {   // (a pair list's bookkeeping; none in the sorted layout)
@@ -423,6 +448,7 @@ __global__ void stepUnits(StepArgs A) {
                 if (!(dx * dx + dy * dy + dz * dz < A.far2)) {   // (a blown run: a NaN or a far position indexed past the engine's arrays)
                     if (A.blown) *A.blown = 1;
                     pf[a] = make_float3(r0[a].x, r0[a].y, r0[a].z); float4* q4 = A.posq + ia[a]; q4->x = pf[a].x; q4->y = pf[a].y; q4->z = pf[a].z; dx = dy = dz = 0.f;
+                    if (DBL) { double4* qd = A.posqD + ia[a]; qd->x = pf[a].x; qd->y = pf[a].y; qd->z = pf[a].z; }
                 }
                 if (dx * dx + dy * dy + dz * dz > hsk[a] * hsk[a]) {   // past its half skin: an overflow atom next step (moved[1] the
                     const int k = atomicAdd(A.moved + 1, 1);           // count, from moved[2]), or a relist past EXCAP
@@ -432,6 +458,12 @@ __global__ void stepUnits(StepArgs A) {
                 drift = fmaxf(drift, ex * ex + ey * ey + ez * ez);
             }
         }
+        }
+    }
+    if (PH == 1) {
+        for (int o = 16; o; o >>= 1) ke += __shfl_xor_sync(0xffffffffu, ke, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(A.keBins + ((u >> 5) & (PBINS - 1)), ke);
+        return;
     }
     for (int o = 16; o; o >>= 1) { px += __shfl_xor_sync(0xffffffffu, px, o); py += __shfl_xor_sync(0xffffffffu, py, o); pz += __shfl_xor_sync(0xffffffffu, pz, o); }
     if ((threadIdx.x & 31) == 0) {   // (into a bin: every warp adding into one total was 14,000 atomics on three addresses, 30 us of Cellulose's 140)
@@ -440,6 +472,12 @@ __global__ void stepUnits(StepArgs A) {
     for (int o = 16; o; o >>= 1) drift = fmaxf(drift, __shfl_xor_sync(0xffffffffu, drift, o));
     if ((threadIdx.x & 31) == 0 && drift > 0.f) atomicMax(A.driftBits, __float_as_uint(sqrtf(drift)));
 }
+__global__ void stepUnits(StepArgs A) { stepUnitsBody<0>(A); }
+__global__ void stepUnitsKick(StepArgs A) { stepUnitsBody<1>(A); }
+__global__ void stepUnitsRest(StepArgs A) { stepUnitsBody<2>(A); }
+__global__ void stepUnitsD(StepArgs A) { stepUnitsBody<0, true>(A); }
+__global__ void stepUnitsKickD(StepArgs A) { stepUnitsBody<1, true>(A); }
+__global__ void stepUnitsRestD(StepArgs A) { stepUnitsBody<2, true>(A); }
 
 // the largest relative constraint violation, |r^2 - d^2| / d^2, into *err (float bits, atomicMax on non-negatives)
 __global__ void constraintError(int nc, const Cluster* cl, const double3* x, unsigned* err) {
