@@ -891,6 +891,7 @@ static int foldMain(int argc, char** argv) {
     // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens) - and all of them in one batch where the
     // card has room for their rows (~4.7 KB an atom slot a run, measured; 8 asked): OpenDDE's own 5 seeds x 5 samples
     // at 518 residues on an A100, diffusion 20.7 -> 19.3 s, the preparation made once rather than three times
+    // An explicit --max-parallel-samples caps the sampler's device batch below, without changing this grouping.
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
     size_t perBatch = std::max<size_t>(samples, 10);
@@ -957,9 +958,28 @@ static int foldMain(int argc, char** argv) {
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
     }
-    std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
-      return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
+    std::vector<float> xs;
+    if (diffusion.maxParallelSamples == 0) {
+      // Preserve upstream's automatic batching and direct return without extra host copies.
+      xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
+        return (const float*)denoiseStep(df, noisy, tHat, dLevel);
+      }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
+    } else {
+      // Opt-in cap: keep denoiser scratch alive through every batch; confidence releases it later.
+      const size_t diffusionBatch = (size_t)diffusion.maxParallelSamples;
+      xs.reserve(mySeeds.size() * mask.size() * 3);
+      for (size_t b0 = 0; b0 < mySeeds.size(); b0 += diffusionBatch) {
+        const size_t bn = std::min(diffusionBatch, mySeeds.size() - b0);
+        NS = (int)bn;
+        if (b0 > 0) FRAME_HOOK = nullptr;
+        printf("  diffusion batch %zu: %zu samples (limit %d)\n", b0 / diffusionBatch, bn, diffusion.maxParallelSamples);
+        std::vector<uint64_t> batchSeeds(mySeeds.begin() + b0, mySeeds.begin() + b0 + bn);
+        auto batchXs = sample(steps, batchSeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
+          return (const float*)denoiseStep(df, noisy, tHat, dLevel);
+        }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt);
+        xs.insert(xs.end(), batchXs.begin(), batchXs.end());
+      }
+    }
     if (dealt) {
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);

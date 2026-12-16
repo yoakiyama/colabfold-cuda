@@ -154,6 +154,7 @@ than fetched. Folds are byte-identical either way.
 | `--model=<model>` | `af3` | the checkpoint (see [Models](#models)) |
 | `--out=<path>` | `fold.pdb` | a `.cif` name writes mmCIF |
 | `--samples=N` | 1 | diffusion samples per seed, ranked by AlphaFold 3's ranking score |
+| `--max-parallel-samples=N` | automatic | optional positive cap on diffusion samples per GPU |
 | `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded, each with its own trunk where that depends on the seed (as with a deep alignment) |
 | `--recycles=N` | 3 | trunk recycles (N+1 passes; N for Chai-1) |
 | `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
@@ -185,6 +186,25 @@ than fetched. Folds are byte-identical either way.
 | `--mem` | the device memory in use at each phase, and the largest scratch buffers |
 | `--stages` | each stage's time, the trunk's and the diffusion's |
 | `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
+
+### Diffusion sample batching
+
+`--max-parallel-samples=N` is an optional memory limit for large ensembles on any GPU.
+Without it, automatic batching and the sampling path remain unchanged. For example:
+
+```
+./cf-af3 --model=boltz2 --sequence=YOUR_PROTEIN_SEQUENCE --samples=17 \
+         --max-parallel-samples=5 --out=ensemble.pdb
+```
+
+On one GPU, the diffusion runs batches of 5, 5, 5, and 2 samples. It reuses the trunk
+and prepared denoiser, keeps coordinates in host memory until diffusion finishes,
+then runs confidence scoring and writes all requested samples. The sampler's steps,
+noise schedule, and per-sample seeds are unchanged. Smaller batches can reduce
+throughput. The cap applies to the diffusion sample batch; trunk and confidence
+memory, and the host memory needed for all sample coordinates, are separate costs.
+A resident-server request may set its own cap; the next request starts from the
+server's default again. This option works independently of the model's conditioning.
 
 ### Many folds
 
