@@ -3964,6 +3964,16 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
 #endif
 }
 
+// The end-to-end check is skipped on fused output paths, so clear the per-call accumulators here
+// rather than relying on recall_check_k to reset them after an unfused projection.
+__global__ void recall_clear_k(int nqBlk) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < nqBlk * 128) {
+    d_proj[i] = 0.f;
+    d_sprs[i] = 0.f;
+  }
+}
+
 // Runs after recall_k in the same stream, so d_proj already holds all four heads. It reads the
 // destination BEFORE the output projection writes to it - the pre-add residual WARP named - and
 // keeps a copy so recall_check_k can see what the projection actually added.
@@ -4248,6 +4258,10 @@ void launch(const half* qkvg, const half* bias, int stride, half* out,
     // projection assumes. Under the control (RECALL == 2) the outputs are synthetic, so it stays off.
     const bool projOn = RECALL_DEST.on && RECALL_DEST.C == 128 && RECALL_DEST.pair &&
                         RECALL_DEST.Wout && LF_SPARSE_GRID80_RECALL != 2;
+    if (projOn) {
+      const int clearQb = nqBlk < recall::MAXQB ? nqBlk : recall::MAXQB;
+      recall::recall_clear_k<<<(clearQb * 128 + 255) / 256, 256, 0, stream>>>(clearQb);
+    }
     recall::noteGroup(gSel, G, stream);
     recall::recall_k<<<dim3((unsigned)nqBlk, (unsigned)HEADS), 128, shm, stream>>>(
         qkvg, bias, BlkIdx, gSel, B, n, stride, nqBlk, nkBlk,
