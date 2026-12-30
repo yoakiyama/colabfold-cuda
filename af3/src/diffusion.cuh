@@ -6311,6 +6311,8 @@ inline LF_TLS bool DT_FORK_PLAN = false;      // (the captured steps of this fol
 #ifndef LF_DIFF_BLK16_SM12
 #define LF_DIFF_BLK16_SM12 0
 #endif
+// ...and on sm_89 to 128 SMs (an RTX 4090), where f16 sums run at twice the rate of f32's. An L40S (142 SMs) has no such split and
+// loses 4.5 to 11.4% of these GEMMs to the scan (BIO-RAT)
 #ifndef LF_DIFF_BLK16_SM89
 #define LF_DIFF_BLK16_SM89 0
 #endif
@@ -6350,7 +6352,7 @@ inline bool diffOriginalAf3() {
 inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
 #if (LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   const int cc = ccOf();
-  return haccAllowed() && lfmath::allowApprox() && ((LF_DIFF_BLK16_SM12 && cc == 120) || (LF_DIFF_BLK16_SM89 && cc == 89)) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return haccAllowed() && lfmath::allowApprox() && ((LF_DIFF_BLK16_SM12 && cc == 120) || (LF_DIFF_BLK16_SM89 && cc == 89 && gemm16Sms() <= 128)) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
   return false;
 #endif
