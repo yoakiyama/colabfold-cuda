@@ -213,6 +213,20 @@ inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb
   if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m >= 304 && m <= 576) return {18, 0, false};
   return {0, 0, false};
 }
+// An RTX 4090 (sm_89, 128 SMs), square planes in 16s, 128 to 256 channels, under 696 tokens, where LF_TC_BIG89_TILES' table has nothing: the
+// batch's zero-workspace 128 x 64 tile (18) takes 6 to 16% less than cuBLAS's pick at most planes named here (cuBLASLt 12.9, the median of
+// seven rounds in both orders). The planes left out are level or slower. From 912 other tiles win by 2 to 9% alone, but by 1 to 3% in a
+// fold, so that table's pick stays. --define=LF_TC_4090_TILES=0: off
+#ifndef LF_TC_4090_TILES
+#define LF_TC_4090_TILES 1
+#endif
+inline Bf16Sm89Pick bf16TileSm89At128(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, int batch) {
+  if (!LF_TC_4090_TILES || m != n || n != k || m % 16 || batch < 128 || batch > 256 || ccOf() != 89 || gemm16Sms() != 128) return {0, 0, false};
+  const bool tn = ta == CUBLAS_OP_T && tb == CUBLAS_OP_N, nt = ta == CUBLAS_OP_N && tb == CUBLAS_OP_T;
+  if (tn && m >= 464 && m <= 688 && m != 544 && m != 576 && m != 672) return {18, 0, false};
+  if (nt && ((m >= 464 && m <= 512) || (m >= 592 && m <= 640))) return {18, 0, false};
+  return {0, 0, false};
+}
 // Ampere sm_86 (<=72 SMs, e.g. RTX A4000 48 SMs): cuBLAS default batched pick stays on 64x128 (tile 17)
 // across np=512..1408, losing 1.10-1.44x vs zero-workspace cuBLASLt tiles 20 (128x128) and 24 (256x128).
 // An RTX 3090 (82 SMs) too, with the same table: OpenBind-0 --no-fp8 --approx, 1,000 tokens, 12 mirrored pairs,
@@ -277,7 +291,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
                       cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF) {
   const float zero = 0.f;
   const Bf16Sm89Pick s89 = bf16TileSm89Small(ta, tb, m, nn, k, batch);
-  const Bf16Sm89Pick pick = s89.tile ? s89 : bf16TileSm86(ta, tb, m, nn, k);
+  const Bf16Sm89Pick s128 = s89.tile ? s89 : bf16TileSm89At128(ta, tb, m, nn, k, batch);
+  const Bf16Sm89Pick pick = s128.tile ? s128 : bf16TileSm86(ta, tb, m, nn, k);
   const int tile = pick.tile ? pick.tile : bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch, ta == CUBLAS_OP_N);
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
